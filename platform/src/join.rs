@@ -20,6 +20,14 @@ struct Credentials {
     credential: String,
 }
 
+fn valid_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || ".-_".contains(character))
+}
+
 fn value(config: &str, key: &str) -> Option<String> {
     config.lines().find_map(|line| {
         line.strip_prefix(key)
@@ -52,6 +60,7 @@ pub async fn run(
     controller: String,
     token: String,
     name: Option<String>,
+    zone: Option<String>,
     config_path: PathBuf,
     data_dir: PathBuf,
     controller_data_dir: PathBuf,
@@ -60,14 +69,16 @@ pub async fn run(
         bail!("controller must be an http or https URL");
     }
     let name = name.unwrap_or(fs::read_to_string("/etc/hostname").await?.trim().to_owned());
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || ".-_".contains(character))
-    {
+    if !valid_label(&name) {
         bail!("name may contain only letters, numbers, dots, dashes, and underscores");
     }
     let current = fs::read_to_string(&config_path).await.unwrap_or_default();
+    let zone = zone
+        .or_else(|| value(&current, "SCRAPERACK_NODE_ZONE"))
+        .unwrap_or_else(|| "default".into());
+    if !valid_label(&zone) {
+        bail!("zone may contain only letters, numbers, dots, dashes, and underscores");
+    }
     let cpu = value(&current, "SCRAPERACK_NODE_CPU_MILLIS")
         .context("SCRAPERACK_NODE_CPU_MILLIS is missing from the node configuration")?;
     let memory = value(&current, "SCRAPERACK_NODE_MEMORY_MIB")
@@ -101,8 +112,8 @@ pub async fn run(
         .json::<Credentials>()
         .await?;
     let config = format!(
-        "SCRAPERACK_CONTROLLER={}\nSCRAPERACK_NODE_CREDENTIAL={}\nSCRAPERACK_NODE_NAME={}\nSCRAPERACK_NODE_CPU_MILLIS={}\nSCRAPERACK_NODE_MEMORY_MIB={}\nSCRAPERACK_NODE_VM_START_CONCURRENCY={}",
-        controller, response.credential, name, cpu, memory, vm_start_concurrency
+        "SCRAPERACK_CONTROLLER={}\nSCRAPERACK_NODE_CREDENTIAL={}\nSCRAPERACK_NODE_NAME={}\nSCRAPERACK_NODE_ZONE={}\nSCRAPERACK_NODE_CPU_MILLIS={}\nSCRAPERACK_NODE_MEMORY_MIB={}\nSCRAPERACK_NODE_VM_START_CONCURRENCY={}",
+        controller, response.credential, name, zone, cpu, memory, vm_start_concurrency
     );
 
     systemctl(&["stop", "scraperack-node"]).await?;
@@ -119,7 +130,7 @@ pub async fn run(
     ])
     .await?;
     systemctl(&["enable", "--now", "scraperack-node"]).await?;
-    println!("Joined {controller} as {name}");
+    println!("Joined {controller} as {name} in zone {zone}");
     Ok(())
 }
 

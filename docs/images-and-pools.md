@@ -23,8 +23,8 @@ An import job reports its `status` (`running`, `succeeded`, `failed`), `stage`, 
 shows running imports as rows with a progress bar; clicking a row opens its log. Jobs are
 kept in controller memory (the last 50 finished ones) and are lost on restart.
 
-Nodes download images in the background. A pool can use an image once `ready` is true,
-meaning every ready node has it. Images can be renamed (`PATCH`) or deleted when no pool
+Nodes download the images of the pools they can run, in the background; `nodes` in the
+image list says how many hold it. A pool runs on any node that holds its image and disks. Images can be renamed (`PATCH`) or deleted when no pool
 uses them.
 
 Image build contexts live with the plugins that use them, not in this repository.

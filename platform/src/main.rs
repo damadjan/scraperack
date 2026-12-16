@@ -51,6 +51,9 @@ enum Command {
         controller: String,
         #[arg(long)]
         name: String,
+        /// Zone the node belongs to.
+        #[arg(long, env = "SCRAPERACK_NODE_ZONE", default_value = "default")]
+        zone: String,
         #[arg(long, default_value_t = 8000)]
         cpu_millis: u32,
         #[arg(long, default_value_t = 16384)]
@@ -73,6 +76,9 @@ enum Command {
         token: String,
         #[arg(long)]
         name: Option<String>,
+        /// Zone the node belongs to; keeps the configured zone when left out.
+        #[arg(long)]
+        zone: Option<String>,
         #[arg(long, default_value = "/etc/scraperack/node.env")]
         config: PathBuf,
         #[arg(long, default_value = "/var/lib/scraperack-node")]
@@ -98,6 +104,7 @@ async fn main() -> Result<()> {
         Command::Node {
             controller,
             name,
+            zone,
             cpu_millis,
             memory_mib,
             vm_start_concurrency,
@@ -109,6 +116,7 @@ async fn main() -> Result<()> {
             node::run(
                 controller,
                 name,
+                zone,
                 cpu_millis,
                 memory_mib,
                 vm_start_concurrency,
@@ -124,6 +132,7 @@ async fn main() -> Result<()> {
             controller,
             token,
             name,
+            zone,
             config,
             data_dir,
             controller_data_dir,
@@ -132,6 +141,7 @@ async fn main() -> Result<()> {
                 controller,
                 token,
                 name,
+                zone,
                 config,
                 data_dir,
                 controller_data_dir,

@@ -147,6 +147,13 @@ pub struct VolumeMigration {
 
 /// A node that has not reported for this long is offline.
 pub const NODE_ONLINE_MS: u64 = 15_000;
+/// Running tasks of a node that has not reported for this long fail (volume tasks queue again).
+pub const NODE_LOST_MS: u64 = 60_000;
+/// The controller ends a running task this long after its pool's timeout, in case its
+/// node never reports the timeout itself.
+pub const TASK_TIMEOUT_GRACE_MS: u64 = 60_000;
+/// Zone of nodes that start without one.
+pub const DEFAULT_ZONE: &str = "default";
 /// A migration that takes longer than this is abandoned.
 pub const MIGRATION_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// After a failed migration, tasks start on the volume's node for this long.
@@ -270,10 +277,28 @@ pub struct HostUsage {
     pub disk_available_bytes: Option<u64>,
 }
 
+fn default_zone() -> String {
+    DEFAULT_ZONE.into()
+}
+
+/// Settings shared by all nodes of a zone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Zone {
+    /// Zones with a lower priority get tasks and warm microVMs first.
+    #[serde(default)]
+    pub priority: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: Uuid,
     pub name: String,
+    /// Set by the node when it starts.
+    #[serde(default = "default_zone")]
+    pub zone: String,
+    /// A draining node gets no new tasks or warm microVMs; its running tasks finish.
+    #[serde(default)]
+    pub draining: bool,
     pub cpu_millis: u32,
     pub memory_mib: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,6 +442,13 @@ pub struct Work {
     pub volume: Option<Volume>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expiry {
+    Requeue,
+    Lost,
+    TimedOut,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Cluster {
     pub images: HashMap<Uuid, Image>,
@@ -436,21 +468,88 @@ pub struct Cluster {
     pub node_credentials: HashMap<Uuid, String>,
     #[serde(default)]
     pub api_keys: HashMap<Uuid, crate::keys::ApiKey>,
+    /// Zone settings; a zone exists while a node is in it or it has settings.
     #[serde(default)]
-    round_robin: usize,
+    pub zones: HashMap<String, Zone>,
+}
+
+impl Node {
+    pub fn online(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_seen_ms) < NODE_ONLINE_MS
+    }
+
+    /// Can run the pool's microVMs: online, not draining, artifacts present, big enough.
+    fn can_run(&self, pool: &Pool, now: u64) -> bool {
+        self.online(now)
+            && !self.draining
+            && self.images.contains(&pool.image)
+            && pool.disks_ready(self)
+            && self.cpu_millis >= pool.cpu_millis
+            && self.memory_mib >= pool.memory_mib
+    }
+
+    fn fits_size(&self, pool: &Pool) -> bool {
+        self.cpu_millis >= pool.cpu_millis && self.memory_mib >= pool.memory_mib
+    }
 }
 
 impl Cluster {
-    pub fn image_ready(&self, image: Uuid) -> bool {
-        self.nodes.values().all(|node| node.images.contains(&image))
+    /// Nodes that hold the image.
+    pub fn image_nodes(&self, image: Uuid) -> usize {
+        self.nodes
+            .values()
+            .filter(|node| node.images.contains(&image))
+            .count()
     }
 
-    pub fn disk_ready(&self, key: &str) -> bool {
-        self.nodes.values().all(|node| node.disks.contains(key))
+    /// Nodes that hold the disk.
+    pub fn disk_nodes(&self, key: &str) -> usize {
+        self.nodes
+            .values()
+            .filter(|node| node.disks.contains(key))
+            .count()
     }
 
+    /// Some online node that takes work has the pool's image and disks.
     pub fn pool_ready(&self, pool: &Pool) -> bool {
-        self.image_ready(pool.image) && pool.disks.iter().all(|disk| self.disk_ready(&disk.key))
+        let now = now_ms();
+        self.nodes.values().any(|node| node.can_run(pool, now))
+    }
+
+    pub fn zone_priority(&self, zone: &str) -> i32 {
+        self.zones.get(zone).map_or(0, |zone| zone.priority)
+    }
+
+    /// Pools a node can run, most needed first: pools with queued tasks, then running
+    /// tasks, then warm microVMs, then the rest. Nodes fetch their artifacts in this order.
+    pub fn pools_for_node(&self, node: Uuid) -> Vec<&Pool> {
+        let Some(node) = self.nodes.get(&node) else {
+            return Vec::new();
+        };
+        let mut demand = HashMap::<&str, (usize, usize)>::new();
+        for task in self.tasks.values() {
+            let (queued, active) = demand.entry(task.pool.as_str()).or_default();
+            match task.status {
+                TaskStatus::Queued => *queued += 1,
+                TaskStatus::Assigned | TaskStatus::Running => *active += 1,
+                _ => {}
+            }
+        }
+        let mut pools = self
+            .pools
+            .values()
+            .filter(|pool| node.fits_size(pool))
+            .collect::<Vec<_>>();
+        pools.sort_by_key(|pool| {
+            let (queued, active) = demand.get(pool.name.as_str()).copied().unwrap_or_default();
+            (
+                queued == 0,
+                active == 0,
+                pool.warm_instances == 0,
+                pool.name.clone(),
+            )
+        });
+        pools
     }
 
     pub fn find_pool(&self, key: &str) -> Option<&Pool> {
@@ -459,15 +558,33 @@ impl Cluster {
             .or_else(|| self.pools.values().find(|pool| pool.matches(key)))
     }
 
+    /// Ready once the node holds the images and disks of every pool it can run. It runs a
+    /// pool's tasks as soon as it has that pool's artifacts, ready or not.
     pub fn refresh_node(&mut self, id: Uuid) {
-        let images = self.images.keys().copied().collect::<HashSet<_>>();
-        if let Some(node) = self.nodes.get_mut(&id) {
-            node.status = if images.is_subset(&node.images) {
-                NodeStatus::Ready
-            } else {
-                NodeStatus::Syncing
-            };
-        }
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        let complete = self
+            .pools
+            .values()
+            .filter(|pool| node.fits_size(pool))
+            .all(|pool| node.images.contains(&pool.image) && pool.disks_ready(node));
+        self.nodes.get_mut(&id).unwrap().status = if complete {
+            NodeStatus::Ready
+        } else {
+            NodeStatus::Syncing
+        };
+    }
+
+    /// The node's work is done: it is draining and runs no task or microVM.
+    pub fn drained(&self, node: &Node) -> bool {
+        node.draining
+            && node.vms.is_empty()
+            && node.idle_instances.values().all(|count| *count == 0)
+            && !self.tasks.values().any(|task| {
+                task.node == Some(node.id)
+                    && matches!(task.status, TaskStatus::Assigned | TaskStatus::Running)
+            })
     }
 
     pub fn schedule(&mut self, task_id: Uuid) -> bool {
@@ -504,38 +621,43 @@ impl Cluster {
             return self.schedule_with_volume(task_id, &pool, &volume, can_start);
         }
 
-        let mut candidates = self
+        // Packing: a node where the microVM fits in free memory beats one it would
+        // overcommit; then the lowest zone priority; then a node with an idle microVM of
+        // the pool; then the fullest node, so other nodes empty out and can be released.
+        // When no node fits, the least overcommitted node takes the task.
+        let now = now_ms();
+        let Some(node_id) = self
             .nodes
             .values()
             .filter(|node| {
                 let has_idle = node.idle_instances.get(&pool.name).copied().unwrap_or(0) > 0;
-                node.status == NodeStatus::Ready
-                    && node.images.contains(&pool.image)
-                    && pool.disks_ready(node)
-                    && (has_idle
-                        || (can_start
-                            && node.cpu_millis >= pool.cpu_millis
-                            && node.memory_mib >= pool.memory_mib))
+                node.can_run(pool, now) && (has_idle || can_start)
             })
             .map(|node| {
+                let has_idle = node.idle_instances.get(&pool.name).copied().unwrap_or(0) > 0;
+                let free = node.memory_mib.saturating_sub(node.used_memory_mib);
+                let fits = has_idle || free >= pool.memory_mib;
+                let load = if fits {
+                    u64::from(free)
+                } else {
+                    u64::from(node.used_memory_mib) * 1000 / u64::from(node.memory_mib.max(1))
+                };
                 (
-                    node.idle_instances.get(&pool.name).copied().unwrap_or(0) == 0,
+                    (
+                        !fits,
+                        self.zone_priority(&node.zone),
+                        !has_idle,
+                        load,
+                        node.id,
+                    ),
                     node.id,
                 )
             })
-            .collect::<Vec<_>>();
-        candidates.sort();
-        if candidates.is_empty() {
+            .min()
+            .map(|(_, id)| id)
+        else {
             return false;
-        }
-
-        let prefer_idle = candidates[0].0;
-        let preferred = candidates
-            .iter()
-            .take_while(|candidate| candidate.0 == prefer_idle)
-            .collect::<Vec<_>>();
-        let node_id = preferred[self.round_robin % preferred.len()].1;
-        self.round_robin = self.round_robin.wrapping_add(1);
+        };
         let node = self.nodes.get_mut(&node_id).unwrap();
         let idle = node.idle_instances.entry(pool.name.clone()).or_default();
         if *idle > 0 {
@@ -584,29 +706,23 @@ impl Cluster {
             return false;
         }
         let idle_on = |node: &Node| node.idle_instances.get(&pool.name).copied().unwrap_or(0);
-        let usable = |node: &Node| {
-            node.status == NodeStatus::Ready
-                && now.saturating_sub(node.last_seen_ms) < NODE_ONLINE_MS
-                && node.images.contains(&pool.image)
-                && pool.disks_ready(node)
-                && node.cpu_millis >= pool.cpu_millis
-                && node.memory_mib >= pool.memory_mib
-                && (can_start || idle_on(node) > 0)
-        };
+        let usable = |node: &Node| node.can_run(pool, now) && (can_start || idle_on(node) > 0);
         let fits = |node: &Node| {
             idle_on(node) > 0
                 || node.used_memory_mib.saturating_add(pool.memory_mib) <= node.memory_mib
         };
         let free = |node: &Node| node.memory_mib.saturating_sub(node.used_memory_mib);
-        // Roomiest usable node first; ties go to the lower ID so placement is stable.
+        // A node where it fits first, then the lowest zone priority, then the roomiest
+        // node (volumes stay for long); ties go to the lower ID so placement is stable.
+        let priority = |node: &Node| std::cmp::Reverse(self.zone_priority(&node.zone));
         let best = |exclude: Option<Uuid>, need_fit: bool| {
             self.nodes
                 .values()
                 .filter(|node| Some(node.id) != exclude && usable(node))
                 .filter(|node| !need_fit || fits(node))
                 .max_by(|left, right| {
-                    (fits(left), free(left))
-                        .cmp(&(fits(right), free(right)))
+                    (fits(left), priority(left), free(left))
+                        .cmp(&(fits(right), priority(right), free(right)))
                         .then(right.id.cmp(&left.id))
                 })
                 .map(|node| node.id)
@@ -734,6 +850,96 @@ impl Cluster {
                 node.used_memory_mib = node.used_memory_mib.saturating_sub(pool.memory_mib);
             }
         }
+    }
+
+    /// Ends or requeues tasks whose node went silent, and running tasks long past their
+    /// pool's timeout. Tasks assigned to a node that stopped reporting queue again (the node
+    /// never picked them up); running tasks fail once the node is lost, except volume tasks,
+    /// which queue again and wait for their volume's node. Returns the tasks that changed
+    /// and the tasks that ended (removed from the cluster).
+    pub fn expire_tasks(&mut self, now: u64) -> (Vec<Task>, Vec<Task>) {
+        let mut decisions = Vec::new();
+        for task in self.tasks.values() {
+            let silent = task
+                .node
+                .and_then(|node| self.nodes.get(&node))
+                .map_or(u64::MAX, |node| now.saturating_sub(node.last_seen_ms));
+            match task.status {
+                TaskStatus::Assigned if silent >= NODE_ONLINE_MS => {
+                    decisions.push((task.id, Expiry::Requeue));
+                }
+                TaskStatus::Running if silent >= NODE_LOST_MS => {
+                    decisions.push((task.id, Expiry::Lost));
+                }
+                TaskStatus::Running => {
+                    let limit = self
+                        .pools
+                        .get(&task.pool)
+                        .map(|pool| pool.timeout_secs.saturating_mul(1000));
+                    if let (Some(limit), Some(started)) = (limit, task.started_at_ms)
+                        && now.saturating_sub(started)
+                            >= limit.saturating_add(TASK_TIMEOUT_GRACE_MS)
+                    {
+                        decisions.push((task.id, Expiry::TimedOut));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.apply_expiries(decisions, now)
+    }
+
+    /// Frees an offline node's tasks at once, as if it had been lost: assigned tasks
+    /// queue again, running tasks fail (volume tasks queue again).
+    pub fn evict_node(&mut self, node: Uuid, now: u64) -> (Vec<Task>, Vec<Task>) {
+        let decisions = self
+            .tasks
+            .values()
+            .filter(|task| task.node == Some(node))
+            .filter_map(|task| match task.status {
+                TaskStatus::Assigned => Some((task.id, Expiry::Requeue)),
+                TaskStatus::Running => Some((task.id, Expiry::Lost)),
+                _ => None,
+            })
+            .collect();
+        self.apply_expiries(decisions, now)
+    }
+
+    fn apply_expiries(
+        &mut self,
+        decisions: Vec<(Uuid, Expiry)>,
+        now: u64,
+    ) -> (Vec<Task>, Vec<Task>) {
+        let mut changed = Vec::new();
+        let mut ended = Vec::new();
+        for (id, expiry) in decisions {
+            self.release(id, false);
+            let task = self.tasks.get_mut(&id).unwrap();
+            let requeue = match expiry {
+                Expiry::Requeue => true,
+                Expiry::Lost => task.volume.is_some() && task.stop.is_none(),
+                Expiry::TimedOut => false,
+            };
+            if requeue {
+                tracing::info!(task = %id, "queueing a task again: its node went offline");
+                task.status = TaskStatus::Queued;
+                task.node = None;
+                task.started_at_ms = None;
+                changed.push(task.clone());
+                continue;
+            }
+            if expiry == Expiry::TimedOut {
+                task.status = TaskStatus::TimedOut;
+                task.error = Some("the task exceeded its pool's timeout".into());
+            } else {
+                task.status = TaskStatus::Failed;
+                task.error = Some("the task's node went offline".into());
+            }
+            task.finished_at_ms = Some(now);
+            tracing::warn!(task = %id, error = ?task.error, "ending a task");
+            ended.push(self.tasks.remove(&id).unwrap());
+        }
+        (changed, ended)
     }
 
     pub fn add_warm_instance(&mut self, node_id: Uuid, pool_name: &str) -> bool {
@@ -885,15 +1091,19 @@ impl Cluster {
                     .unwrap_or(u32::MAX),
             )
         };
-        let mut nodes = self
+        // Warm microVMs live in the lowest-priority zone that can run the pool.
+        let now = now_ms();
+        let able = self
             .nodes
             .values()
-            .filter(|node| {
-                node.images.contains(&pool.image)
-                    && pool.disks_ready(node)
-                    && node.cpu_millis >= pool.cpu_millis
-                    && node.memory_mib >= pool.memory_mib
-            })
+            .filter(|node| node.can_run(pool, now))
+            .collect::<Vec<_>>();
+        let Some(priority) = able.iter().map(|node| self.zone_priority(&node.zone)).min() else {
+            return HashMap::new();
+        };
+        let mut nodes = able
+            .into_iter()
+            .filter(|node| self.zone_priority(&node.zone) == priority)
             .map(|node| node.id)
             .collect::<Vec<_>>();
         nodes.sort_unstable();
@@ -958,6 +1168,8 @@ mod tests {
         Node {
             id,
             name: id.to_string(),
+            zone: DEFAULT_ZONE.into(),
+            draining: false,
             cpu_millis: 1000,
             memory_mib: 512,
             host_memory: None,
@@ -972,71 +1184,17 @@ mod tests {
             idle_instances: HashMap::new(),
             vms: Vec::new(),
             status: NodeStatus::Ready,
-            last_seen_ms: 0,
+            last_seen_ms: now_ms(),
         }
     }
 
-    #[test]
-    fn schedules_round_robin_and_overcommits_capacity() {
-        let image = Uuid::new_v4();
-        let first = Uuid::from_u128(1);
-        let second = Uuid::from_u128(2);
-        let mut cluster = Cluster::default();
-        cluster.nodes.insert(first, node(first, image));
-        cluster.nodes.insert(second, node(second, image));
-        cluster.pools.insert(
-            "p".into(),
-            Pool {
-                name: "p".into(),
-                image,
-                warm_instances: 0,
-                max_instances: None,
-                cpu_millis: 250,
-                memory_mib: 512,
-                disk_mib: 1024,
-                timeout_secs: 60,
-                idle_timeout_secs: 30,
-                reuse: true,
-                network: false,
-                ports: Vec::new(),
-                managed_by: None,
-                preload: Vec::new(),
-                ..Default::default()
-            },
-        );
-
-        for expected in [first, second] {
-            let id = Uuid::new_v4();
-            cluster.tasks.insert(
-                id,
-                Task {
-                    id,
-                    pool: "p".into(),
-                    owner: None,
-                    node: None,
-                    status: TaskStatus::Queued,
-                    payload: Value::Null,
-                    variables: HashMap::new(),
-                    result: None,
-                    error: None,
-                    created_at_ms: 0,
-                    started_at_ms: None,
-                    finished_at_ms: None,
-                    metrics: None,
-                    volume: None,
-                    stop: None,
-                },
-            );
-            assert!(cluster.schedule(id));
-            assert_eq!(cluster.tasks[&id].node, Some(expected));
-        }
-
+    fn queued(cluster: &mut Cluster, pool: &str) -> Uuid {
         let id = Uuid::new_v4();
         cluster.tasks.insert(
             id,
             Task {
                 id,
-                pool: "p".into(),
+                pool: pool.into(),
                 owner: None,
                 node: None,
                 status: TaskStatus::Queued,
@@ -1052,12 +1210,225 @@ mod tests {
                 stop: None,
             },
         );
-        assert!(cluster.schedule(id));
-        assert_eq!(cluster.tasks[&id].node, Some(first));
+        id
+    }
+
+    /// Two 1024 MiB nodes and a pool of 256 MiB microVMs.
+    fn packing_cluster() -> (Cluster, Uuid, Uuid) {
+        let image = Uuid::new_v4();
+        let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut cluster = Cluster::default();
+        for id in [first, second] {
+            let mut node = node(id, image);
+            node.memory_mib = 1024;
+            cluster.nodes.insert(id, node);
+        }
+        cluster.pools.insert(
+            "p".into(),
+            Pool {
+                name: "p".into(),
+                image,
+                cpu_millis: 250,
+                memory_mib: 256,
+                disk_mib: 1024,
+                timeout_secs: 60,
+                reuse: true,
+                ..Default::default()
+            },
+        );
+        (cluster, first, second)
+    }
+
+    #[test]
+    fn packs_tasks_onto_the_fullest_node_then_overcommits_the_least_loaded() {
+        let (mut cluster, first, second) = packing_cluster();
+        cluster.nodes.get_mut(&second).unwrap().used_memory_mib = 256;
+        for _ in 0..3 {
+            let task = queued(&mut cluster, "p");
+            assert!(cluster.schedule(task));
+            assert_eq!(
+                cluster.tasks[&task].node,
+                Some(second),
+                "the fullest node that fits"
+            );
+        }
+        for _ in 0..4 {
+            let task = queued(&mut cluster, "p");
+            assert!(cluster.schedule(task));
+            assert_eq!(cluster.tasks[&task].node, Some(first));
+        }
         assert_eq!(cluster.nodes[&first].used_memory_mib, 1024);
-        cluster.pools.get_mut("p").unwrap().warm_instances = 4;
-        assert!(cluster.add_warm_instance(second, "p"));
         assert_eq!(cluster.nodes[&second].used_memory_mib, 1024);
+        let task = queued(&mut cluster, "p");
+        assert!(cluster.schedule(task), "full nodes are overcommitted");
+        let over = cluster.tasks[&task].node.unwrap();
+        let task = queued(&mut cluster, "p");
+        assert!(cluster.schedule(task));
+        assert_ne!(
+            cluster.tasks[&task].node,
+            Some(over),
+            "the least overcommitted node"
+        );
+    }
+
+    #[test]
+    fn fills_the_lower_zone_priority_first_and_overflows() {
+        let (mut cluster, home, cloud) = packing_cluster();
+        cluster.nodes.get_mut(&home).unwrap().zone = "home".into();
+        cluster.nodes.get_mut(&cloud).unwrap().zone = "cloud".into();
+        cluster.zones.insert("cloud".into(), Zone { priority: 10 });
+        cluster.nodes.get_mut(&cloud).unwrap().used_memory_mib = 768;
+        for _ in 0..4 {
+            let task = queued(&mut cluster, "p");
+            assert!(cluster.schedule(task));
+            assert_eq!(cluster.tasks[&task].node, Some(home));
+        }
+        let task = queued(&mut cluster, "p");
+        assert!(cluster.schedule(task));
+        assert_eq!(
+            cluster.tasks[&task].node,
+            Some(cloud),
+            "overflow once home is full"
+        );
+        let task = queued(&mut cluster, "p");
+        assert!(cluster.schedule(task));
+        assert_eq!(
+            cluster.tasks[&task].node,
+            Some(home),
+            "everything full: overcommit home"
+        );
+    }
+
+    #[test]
+    fn skips_draining_and_offline_nodes() {
+        let (mut cluster, first, second) = packing_cluster();
+        cluster.nodes.get_mut(&first).unwrap().draining = true;
+        cluster.nodes.get_mut(&second).unwrap().last_seen_ms = 0;
+        let task = queued(&mut cluster, "p");
+        assert!(!cluster.schedule(task));
+        assert!(!cluster.pool_ready(&cluster.pools["p"].clone()));
+        cluster.nodes.get_mut(&second).unwrap().last_seen_ms = now_ms();
+        assert!(cluster.schedule(task));
+        assert_eq!(cluster.tasks[&task].node, Some(second));
+        cluster.pools.get_mut("p").unwrap().warm_instances = 2;
+        assert!(
+            !cluster.warm_instance_needed(first, "p"),
+            "no warm microVMs while draining"
+        );
+        assert!(cluster.warm_instance_needed(second, "p"));
+        assert!(!cluster.drained(&cluster.nodes[&second].clone()));
+        assert!(cluster.drained(&cluster.nodes[&first].clone()));
+    }
+
+    #[test]
+    fn keeps_warm_instances_in_the_lowest_priority_zone() {
+        let (mut cluster, home, cloud) = packing_cluster();
+        cluster.nodes.get_mut(&cloud).unwrap().zone = "cloud".into();
+        cluster.zones.insert("cloud".into(), Zone { priority: 10 });
+        cluster.pools.get_mut("p").unwrap().warm_instances = 2;
+        assert!(!cluster.warm_instance_needed(cloud, "p"));
+        assert!(cluster.add_warm_instance(home, "p"));
+        assert!(cluster.add_warm_instance(home, "p"));
+        assert!(!cluster.warm_instance_needed(home, "p"));
+    }
+
+    #[test]
+    fn requeues_and_fails_the_tasks_of_a_silent_node() {
+        let (mut cluster, first, _) = packing_cluster();
+        let now = now_ms();
+        let assigned = queued(&mut cluster, "p");
+        let running = queued(&mut cluster, "p");
+        assert!(cluster.schedule(assigned));
+        assert!(cluster.schedule(running));
+        assert_eq!(cluster.tasks[&running].node, Some(first));
+        let task = cluster.tasks.get_mut(&running).unwrap();
+        task.status = TaskStatus::Running;
+        task.started_at_ms = Some(now);
+
+        cluster.nodes.get_mut(&first).unwrap().last_seen_ms = now - NODE_ONLINE_MS;
+        let (changed, ended) = cluster.expire_tasks(now);
+        assert_eq!(
+            changed.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![assigned]
+        );
+        assert!(ended.is_empty(), "running tasks get time to report");
+        assert_eq!(cluster.tasks[&assigned].status, TaskStatus::Queued);
+        assert_eq!(cluster.nodes[&first].used_memory_mib, 256);
+
+        cluster.nodes.get_mut(&first).unwrap().last_seen_ms = now - NODE_LOST_MS;
+        let (changed, ended) = cluster.expire_tasks(now);
+        assert!(changed.is_empty());
+        assert_eq!(ended[0].id, running);
+        assert_eq!(ended[0].status, TaskStatus::Failed);
+        assert!(!cluster.tasks.contains_key(&running));
+        assert_eq!(cluster.nodes[&first].used_memory_mib, 0);
+    }
+
+    #[test]
+    fn times_out_running_tasks_in_the_controller() {
+        let (mut cluster, _, _) = packing_cluster();
+        let now = now_ms();
+        let task = queued(&mut cluster, "p");
+        assert!(cluster.schedule(task));
+        let running = cluster.tasks.get_mut(&task).unwrap();
+        running.status = TaskStatus::Running;
+        running.started_at_ms = Some(now - 60_000 - TASK_TIMEOUT_GRACE_MS + 1);
+        let (changed, ended) = cluster.expire_tasks(now);
+        assert!(changed.is_empty() && ended.is_empty());
+        let (_, ended) = cluster.expire_tasks(now + 1);
+        assert_eq!(ended[0].status, TaskStatus::TimedOut);
+    }
+
+    #[test]
+    fn evicting_an_offline_node_frees_its_tasks() {
+        let (mut cluster, first, _) = packing_cluster();
+        cluster.nodes.get_mut(&first).unwrap().used_memory_mib = 512;
+        let assigned = queued(&mut cluster, "p");
+        let running = queued(&mut cluster, "p");
+        assert!(cluster.schedule(assigned));
+        assert!(cluster.schedule(running));
+        cluster.tasks.get_mut(&running).unwrap().status = TaskStatus::Running;
+        let (changed, ended) = cluster.evict_node(first, now_ms());
+        assert_eq!(changed[0].id, assigned);
+        assert_eq!(ended[0].id, running);
+    }
+
+    #[test]
+    fn a_node_is_ready_once_it_holds_its_pools_artifacts() {
+        let (mut cluster, first, _) = packing_cluster();
+        let other = Uuid::new_v4();
+        cluster.pools.insert(
+            "big".into(),
+            Pool {
+                name: "big".into(),
+                image: other,
+                memory_mib: 4096,
+                ..Default::default()
+            },
+        );
+        cluster.refresh_node(first);
+        assert_eq!(
+            cluster.nodes[&first].status,
+            NodeStatus::Ready,
+            "too big pools don't count"
+        );
+        cluster.pools.get_mut("big").unwrap().memory_mib = 256;
+        cluster.refresh_node(first);
+        assert_eq!(cluster.nodes[&first].status, NodeStatus::Syncing);
+        assert_eq!(
+            cluster
+                .pools_for_node(first)
+                .iter()
+                .map(|pool| pool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["big", "p"]
+        );
+        queued(&mut cluster, "p");
+        assert_eq!(
+            cluster.pools_for_node(first)[0].name,
+            "p",
+            "pools with queued tasks first"
+        );
     }
 
     #[test]
