@@ -76,7 +76,8 @@ html, body, #app, .q-layout, .q-page-container { background: var(--base); color:
 .data-grid .ag-filter-apply-panel-button { border: 1px solid var(--line); background: var(--surface); color: var(--accent); padding: 3px 10px; }
 .data-grid .ag-filter-apply-panel-button:hover { background: var(--nav-active); }
 .q-btn, .q-btn-group, .q-btn-toggle, .q-field--outlined .q-field__control, .q-field--filled .q-field__control,
-.q-menu, .q-tooltip, .q-chip { border-radius: 3px; }
+.q-menu, .q-tooltip, .q-chip, .q-notification { border-radius: 3px; }
+.q-uploader, .nicegui-code { border-radius: 5px; }
 /* FE-41: textareas keep a fixed size. */
 .q-textarea .q-field__native { resize: none; overflow-y: auto; }
 .q-dialog__backdrop { backdrop-filter: blur(4px); background: rgb(0 0 0 / 55%); }
@@ -178,7 +179,7 @@ html, body, #app, .q-layout, .q-page-container { background: var(--base); color:
 .home-meter span { color: #c8bfcb; font-size: 12px; font-weight: 600; }
 .home-meter strong { font-size: 22px; letter-spacing: -.03em; }
 .home-meter.warm strong, .home-meter.hot strong { color: var(--signal); }
-.home-meter i { display: block; height: 8px; margin: 6px 0 5px; border-radius: 4px;
+.home-meter i { display: block; height: 8px; margin: 6px 0 5px; border-radius: 3px;
   background: linear-gradient(90deg, var(--signal) var(--fill), #2b2530 var(--fill)); }
 .home-meter small { display: block; color: #9f97a5; font-size: 11px; line-height: 1.4; }
 
