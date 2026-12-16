@@ -111,7 +111,8 @@ html, body, #app, .q-layout, .q-page-container { background: var(--base); color:
 .error-block { border-color: #7f1d1d; background: #230b0b; }
 .status-starting { color: #f0abfc; border-color: #86198f; background: #3b0a45; }
 .status-stopped { color: #d4d4d4; border-color: #525252; background: #262626; }
-.app-page:has(> .plugin-frame) { height: 100dvh; }
+/* Plugin pages bring their own 12px padding, so the frame goes edge to edge. */
+.app-page:has(> .plugin-frame) { height: 100dvh; padding: 0; gap: 0; }
 .plugin-frame { display: block; width: 100%; flex: 1 1 0; min-height: 0; border: 0; background: var(--base); }
 @media (max-width: 1000px) {
   .detail-grid { grid-template-columns: repeat(2, 1fr); }
@@ -165,7 +166,7 @@ html, body, #app, .q-layout, .q-page-container { background: var(--base); color:
 /* Scale next */
 
 /* Hardware */
-.home-nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 10px; }
+.home-nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: var(--space); }
 .home-node { padding: 14px; border: 1px solid #2c2630; border-radius: 5px; background: #121014; }
 .home-node.hot, .home-node.warm { border-color: color-mix(in srgb, var(--signal) 45%, #2c2630); }
 .home-node header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; margin-bottom: 12px; }
