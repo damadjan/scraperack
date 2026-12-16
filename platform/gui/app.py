@@ -266,7 +266,7 @@ def shell(active, plugins=()):
                     ui.label(label).classes("nav-label")
     content = ui.column().classes("app-page")
     with content:
-        ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense").classes("mobile-menu")
+        ui.button(icon="menu", on_click=drawer.toggle).props("flat dense").classes("mobile-menu")
     return content
 
 
@@ -419,7 +419,7 @@ async def nodes_page():
             with ui.row().classes("items-center w-full"):
                 ui.label(f'{selected["name"]} settings').classes("section-title")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             concurrency = ui.number(
                 "Concurrent VM starts", value=selected["vm_start_concurrency"], min=1,
                 step=1, precision=0,
@@ -494,7 +494,7 @@ async def nodes_page():
             with ui.row().classes("items-center w-full"):
                 ui.label("Zones").classes("section-title")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             ui.label("Nodes join a zone with --zone. Tasks and warm microVMs go to the zone "
                      "with the lowest priority first; other zones take the overflow.") \
                 .classes("text-sm muted")
@@ -647,7 +647,7 @@ async def images_page():
             with ui.row().classes("items-center w-full"):
                 ui.label("Import Docker image").classes("section-title")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             ui.label("Pull a linux/amd64 image and convert it to a microVM root filesystem. "
                      "The image needs /usr/bin/python3 for the guest agent. "
                      "The import keeps running in the background.").classes("text-sm muted")
@@ -697,7 +697,7 @@ async def images_page():
                     title = ui.label().classes("dialog-title")
                 pill = ui.label().classes("status-pill")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             stage = ui.label().classes("text-sm")
             bar = ui.linear_progress(value=0, show_value=False, size="8px", color="primary")
             error_box = ui.label().classes("error-block mono text-sm w-full")
@@ -775,7 +775,7 @@ async def images_page():
                     ui.label(image["name"]).classes("dialog-title")
                 ui.label(status).classes(f"status-pill status-{status}")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             with ui.element("div").classes("detail-grid w-full"):
                 detail_card("Size", size(image["size"]))
                 detail_card("Nodes", f'On {image["nodes"]} node{"" if image["nodes"] == 1 else "s"} '
@@ -887,7 +887,7 @@ async def pools_page():
             with ui.row().classes("items-center w-full"):
                 ui.label("Create VM pool").classes("section-title")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             ui.label("A set of identical microVMs from one image. "
                      "Plugins create and own their pools; use this for pools of your own.") \
                 .classes("text-sm muted")
@@ -966,7 +966,7 @@ def install_dialog(on_installed):
         with ui.row().classes("items-center w-full"):
             ui.label("Install plugin").classes("section-title")
             ui.space()
-            close_button = ui.button(icon="close", on_click=dialog.close).props("flat round")
+            close_button = ui.button(icon="close", on_click=dialog.close).props("flat dense")
         step = ui.label("1. Choose the plugin's .tar.gz archive").classes("text-sm muted")
         review = ui.column().classes("w-full gap-1")
         log = ui.code("").classes("json-code w-full")
@@ -1087,7 +1087,7 @@ async def plugins_page():
                 ui.label(f'{name} {plugin["version"]}').classes("section-title")
                 ui.label(plugin["status"]).classes(f'status-pill status-{plugin["status"]}')
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             if plugin.get("message"):
                 ui.label(plugin["message"]).classes("mono text-sm")
             ui.label("Recent log").classes("section-title")
@@ -1288,7 +1288,7 @@ async def keys_page():
             with ui.row().classes("items-center w-full"):
                 ui.label("Create API key").classes("section-title")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             name = ui.input("Name", placeholder="jobsites scraper").classes("w-full")
             expiry = ui.select(list(KEY_EXPIRY), label="Expires").classes("w-48")
             ui.label("Access").classes("section-title")
@@ -1326,7 +1326,7 @@ async def keys_page():
                 ui.label(key["name"]).classes("section-title")
                 ui.label(key_status(key)).classes(f"status-pill status-{key_status(key)}")
                 ui.space()
-                ui.button(icon="close", on_click=dialog.close).props("flat round")
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
             ui.label(f'{key["prefix"]}… · created {stamp(key["created_at_ms"])}').classes("mono text-sm muted")
             if key.get("previous_expires_at_ms"):
                 ui.label(f'The previous key still works until {stamp(key["previous_expires_at_ms"])}.') \
