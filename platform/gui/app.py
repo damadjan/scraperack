@@ -3,6 +3,7 @@ import json
 import os
 import shlex
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -16,6 +17,8 @@ from nicegui import app, ui
 
 from home import home_html, title
 
+ACCENT = "#d946ef"
+INFO = "#7dd3fc"  # light blue for info notifications
 CONTROLLER = os.getenv("SCRAPERACK_URL", "http://127.0.0.1:7070").rstrip("/")
 PUBLIC_CONTROLLER = os.getenv("SCRAPERACK_PUBLIC_URL", "")
 client = httpx.AsyncClient(base_url=CONTROLLER, timeout=10)
@@ -120,6 +123,43 @@ def notify_error(error):
     ui.notify(str(error), type="negative", position="top-right")
 
 
+def notify_info(message):
+    """Info notification: light blue with dark text."""
+    ui.notify(message, type="info", textColor="grey-10")
+
+
+class LoadingOverlay:
+    """Blocks the page with a spinner while its data loads."""
+
+    def __init__(self):
+        with ui.dialog().props("persistent") as self.dialog:
+            with ui.card().classes("items-center gap-3 px-8 py-6"):
+                ui.spinner(size="xl")
+                ui.label("Loading...").classes("text-base text-gray-300")
+
+    @asynccontextmanager
+    async def __call__(self):
+        self.dialog.open()
+        await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            self.dialog.close()
+
+
+def on_page_open(load, every=None):
+    """Runs `load` under the loading overlay once the page shows, then every `every` seconds."""
+    loading = LoadingOverlay()
+
+    async def first():
+        async with loading():
+            await load()
+        if every:
+            ui.timer(every, load)
+
+    ui.timer(0.1, first, once=True)
+
+
 def stamp(value):
     return datetime.fromtimestamp(value / 1000, ZoneInfo(display["timezone"])).strftime("%Y-%m-%d %H:%M:%S %Z") if value else "—"
 
@@ -210,16 +250,10 @@ PLUGIN_ICONS = {
 
 def shell(active, plugins=()):
     """Page layout; ``plugins`` lists installed plugins for their sidebar entries."""
-    ui.colors(primary="#d946ef")
-    ui.dark_mode().enable()
-    drawer = ui.left_drawer(value=None).props("width=220 breakpoint=800").classes("compact-drawer")
+    ui.colors(primary=ACCENT, info=INFO)
+    ui.add_head_html(f"<style>:root {{ --accent: {ACCENT}; }}</style>")
+    drawer = ui.left_drawer(value=True).props("width=220 breakpoint=800 bordered").classes("app-drawer")
     with drawer:
-        with ui.row().classes("items-center gap-2 px-2 py-2"):
-            ui.icon("developer_board", size="28px").classes("text-primary")
-            with ui.column().classes("gap-0"):
-                ui.label("SCRAPERACK").classes("text-lg font-semibold text-white tracking-wide")
-                ui.label("MicroVM cluster").classes("text-xs muted")
-        ui.separator().classes("mb-1")
         plugin_links = [(f'plugin-{plugin["name"]}', f'/plugin/{quote(plugin["name"], safe="")}',
                          PLUGIN_ICONS.get(plugin["name"], NAV_ICONS["plugin"]),
                          title(plugin["name"]))
@@ -242,13 +276,12 @@ def shell(active, plugins=()):
             if group:
                 ui.label(group).classes("nav-group")
             for key, path, icon, label in links:
-                with ui.button(on_click=lambda path=path: ui.navigate.to(path), color=None) \
-                        .props("flat no-caps").classes(f"nav-link {'nav-active' if key == active else ''}"):
+                with ui.link(target=path).classes(f"nav-link {'nav-active' if key == active else ''}"):
                     ui.html(icon, sanitize=False).classes("nav-icon")
                     ui.label(label).classes("nav-label")
-    content = ui.column().classes("content gap-2")
+    content = ui.column().classes("app-page")
     with content:
-        ui.button(icon="menu", on_click=drawer.toggle).props("flat round").classes("mobile-menu")
+        ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense").classes("mobile-menu")
     return content
 
 
@@ -277,7 +310,9 @@ def table(columns, rows=None, selection=False, row_key=None):
     options = {
         "columnDefs": columns,
         "rowData": rows or [],
-        "defaultColDef": {"sortable": True, "filter": True, "resizable": True, "flex": 1, "minWidth": 100},
+        "defaultColDef": {"sortable": True, "filter": "agTextColumnFilter", "resizable": True, "flex": 1,
+                          "minWidth": 100, "cellDataType": False,
+                          "filterParams": {"maxNumConditions": 10, "buttons": ["reset"]}},
         "pagination": True,
         "paginationAutoPageSize": True,
         "paginationPageSizeSelector": False,
@@ -285,8 +320,8 @@ def table(columns, rows=None, selection=False, row_key=None):
     if selection:
         options["rowSelection"] = {"mode": "singleRow", "checkboxes": False, "enableClickSelection": True}
     if row_key:
-        options[":getRowId"] = f"(params) => params.data.{row_key}"
-    grid = ui.aggrid(options, auto_size_columns=False).classes("data-grid")
+        options[":getRowId"] = f"(params) => String(params.data.{row_key})"
+    grid = ui.aggrid(options, theme="balham", auto_size_columns=False).classes("data-grid")
     return grid.classes("clickable-grid") if selection else grid
 
 
@@ -296,13 +331,34 @@ def set_rows(element, rows):
         element.update()
 
 
+class LiveRows:
+    """Keeps a live grid current: after the first load it sends only the rows that changed."""
+
+    def __init__(self, grid, key):
+        self.grid, self.key, self.sent = grid, key, None
+
+    def show(self, rows):
+        current = {row[self.key]: row for row in rows}
+        if self.sent is None:
+            set_rows(self.grid, rows)
+        else:
+            transaction = {
+                "add": [row for key, row in current.items() if key not in self.sent],
+                "update": [row for key, row in current.items() if key in self.sent and row != self.sent[key]],
+                "remove": [row for key, row in self.sent.items() if key not in current],
+            }
+            with self.grid.props.suspend_updates():
+                self.grid.options["rowData"] = rows
+            if any(transaction.values()):
+                self.grid.run_grid_method("applyTransaction", transaction)
+        self.sent = current
+
+
 @ui.page("/")
 async def dashboard():
-    await ui.context.client.connected()
     with await layout("dashboard"):
         with ui.column().classes("home-page"):
             with ui.row().classes("home-header"):
-                ui.label("Home").classes("home-title")
                 status = ui.label("Connecting").classes("home-feed").props('role="status"')
             warning = ui.label().classes("home-warning")
             warning.set_visibility(False)
@@ -323,17 +379,14 @@ async def dashboard():
             warning.text = f"Cluster feed unavailable. {error}"
             warning.set_visibility(True)
 
-    await refresh()
-    ui.timer(2, refresh)
+    on_page_open(refresh, every=2)
 
 
 @ui.page("/nodes")
 async def nodes_page():
     with await layout("nodes"):
-        with ui.row().classes("items-center w-full"):
-            ui.label("Cluster nodes").classes("section-title")
+        with ui.row().classes("toolbar"):
             ui.space()
-            ui.label("Live · 1 second").classes("text-xs muted")
             zones_button = ui.button("Zones", icon="public").props("outline no-caps")
         nodes = table([
             {"headerName": "Name", "field": "name"},
@@ -345,14 +398,11 @@ async def nodes_page():
             {"headerName": "Disks", "field": "disk_count", "maxWidth": 100},
             {"headerName": "Idle VMs", "field": "idle_count", "maxWidth": 110},
             {"headerName": "Concurrent VM starts", "field": "vm_start_concurrency", "minWidth": 190},
-            {"headerName": "Last heartbeat", "field": "last_seen", "minWidth": 190},
+            {"headerName": "Last heartbeat", "field": "last_seen", "tooltipField": "last_seen_at", "minWidth": 150},
         ], row_key="id")
-
-    known = {}
-    initialized = False
+    live = LiveRows(nodes, "id")
 
     async def refresh():
-        nonlocal known, initialized
         try:
             data = await request("GET", "/v1/nodes")
             rows = [
@@ -368,25 +418,11 @@ async def nodes_page():
                  "idle_count": sum(node.get("idle_instances", {}).values()),
                  "vm_start_concurrency": node.get("vm_start_concurrency")
                                          or max(1, node["cpu_millis"] // 2000),
-                 "last_seen": stamp(node["last_seen_ms"])}
+                 "last_seen": ago(node["last_seen_ms"]),
+                 "last_seen_at": stamp(node["last_seen_ms"])}
                 for node in data
             ]
-            current = {row["id"]: row for row in rows}
-            if not initialized:
-                set_rows(nodes, rows)
-                known = current
-                initialized = True
-                return
-            transaction = {
-                "add": [row for key, row in current.items() if key not in known],
-                "update": [row for key, row in current.items() if key in known and row != known[key]],
-                "remove": [row for key, row in known.items() if key not in current],
-            }
-            with nodes.props.suspend_updates():
-                nodes.options["rowData"] = rows
-            if any(transaction.values()):
-                nodes.run_grid_method("applyTransaction", transaction)
-            known = current
+            live.show(rows)
         except Exception as error:
             notify_error(error)
 
@@ -505,8 +541,7 @@ async def nodes_page():
 
     zones_button.on_click(open_zones)
     nodes.classes("clickable-grid").on("cellClicked", settings, ["data"])
-    await refresh()
-    ui.timer(1, refresh)
+    on_page_open(refresh, every=1)
 
 
 def node_state(node):
@@ -545,13 +580,13 @@ def image_rows(images, imports):
             "row_id": job["id"], "kind": "import", "name": job["name"],
             "status": {"running": "importing"}.get(job["status"], job["status"]),
             "progress": job.get("progress"), "detail": import_detail(job),
-            "display_size": "—", "short_hash": "—", "id": job["image"],
+            "display_size": "—",
         })
     for image in images:
         rows.append({
             "row_id": image["id"], "kind": "image", "name": image["name"],
             "status": image_status(image), "progress": None, "detail": "",
-            "display_size": size(image["size"]), "short_hash": image["sha256"][:16], "id": image["id"],
+            "display_size": size(image["size"]),
         })
     return rows
 
@@ -576,7 +611,7 @@ def log_block(title="Log"):
 
     def copy_log():
         copy_text(log.content)
-        ui.notify("Log copied")
+        notify_info("Log copied")
 
     copy.on_click(copy_log)
     return log
@@ -595,8 +630,7 @@ async def confirm(title, message, action):
 @ui.page("/images")
 async def images_page():
     with await layout("images"):
-        with ui.row().classes("items-center w-full"):
-            ui.label("Images").classes("section-title")
+        with ui.row().classes("toolbar"):
             ui.space()
             import_button = ui.button("Import image", icon="download").props("unelevated no-caps")
         images = table([
@@ -605,10 +639,9 @@ async def images_page():
             {"headerName": "Progress", "field": "progress", "minWidth": 220, ":cellRenderer": "progressRenderer",
              "sortable": False, "filter": False},
             {"headerName": "Size", "field": "display_size", "maxWidth": 120},
-            {"headerName": "SHA-256", "field": "short_hash", "cellClass": "mono"},
-            {"headerName": "ID", "field": "id", "cellClass": "mono", "minWidth": 260},
         ], row_key="row_id")
     images.classes("clickable-grid")
+    live = LiveRows(images, "row_id")
     # Dialogs opened from grid clicks must not be built inside the grid element.
     dialogs = ui.element("div")
     state = {"images": [], "imports": []}
@@ -616,7 +649,7 @@ async def images_page():
     async def refresh():
         state["images"], state["imports"] = await asyncio.gather(
             request("GET", "/v1/images"), request("GET", "/v1/images/imports"))
-        set_rows(images, image_rows(state["images"], state["imports"]))
+        live.show(image_rows(state["images"], state["imports"]))
 
     async def safe_refresh():
         try:
@@ -811,15 +844,13 @@ async def images_page():
 
     import_button.on_click(lambda: open_import())
     images.on("cellClicked", open_row, ["data"])
-    await safe_refresh()
-    ui.timer(1, refresh)
+    on_page_open(safe_refresh, every=1)
 
 
 @ui.page("/pools")
 async def pools_page():
     with await layout("pools"):
-        with ui.row().classes("items-center w-full"):
-            ui.label("VM Pools").classes("section-title")
+        with ui.row().classes("toolbar"):
             ui.space()
             delete_button = ui.button("Delete", icon="delete", color="negative").props("outline no-caps")
             create_button = ui.button("Create pool", icon="add").props("unelevated no-caps")
@@ -840,7 +871,6 @@ async def pools_page():
             {"headerName": "Ports", "field": "display_ports", "minWidth": 180},
             {"headerName": "Revision", "field": "revision", "maxWidth": 110},
             {"headerName": "Ready", "field": "ready", "maxWidth": 90},
-            {"headerName": "Pool name", "field": "name", "cellClass": "mono", "minWidth": 200},
         ], selection=True, row_key="name")
     # Dialogs must not be built inside the grid element.
     dialogs = ui.element("div")
@@ -881,15 +911,15 @@ async def pools_page():
                 image = ui.select({item["id"]: item["name"] for item in images_data if item["compatible"]},
                                   label="Image").classes("grow")
             with ui.row().classes("w-full no-wrap"):
-                cpu = ui.number("CPU cores", value=1, min=0.01, step=0.05).classes("grow")
-                memory = ui.number("Memory MiB", value=256, min=64, step=64).classes("grow")
-                disk = ui.number("Disk MiB", value=1024, min=64, step=64).classes("grow")
+                cpu = ui.number("CPU cores", min=0.01, step=0.05).classes("grow")
+                memory = ui.number("Memory MiB", min=64, step=64).classes("grow")
+                disk = ui.number("Disk MiB", min=64, step=64).classes("grow")
             with ui.row().classes("w-full no-wrap"):
-                timeout = ui.number("Timeout sec", value=30, min=1).classes("grow")
-                idle_timeout = ui.number("Idle timeout sec", value=30, min=0).classes("grow")
+                timeout = ui.number("Timeout sec", min=1).classes("grow")
+                idle_timeout = ui.number("Idle timeout sec", min=0).classes("grow")
             with ui.row().classes("w-full no-wrap"):
-                warm = ui.number("Warm instances", value=0, min=0).classes("grow")
-                maximum = ui.number("Max instances", value=8, min=1).classes("grow")
+                warm = ui.number("Warm instances", min=0).classes("grow")
+                maximum = ui.number("Max instances", min=1).classes("grow")
             ports = ui.input("Ports", placeholder="vnc=5900, cdp=9222").classes("w-full")
             with ui.row().classes("w-full"):
                 reuse = ui.switch("Reuse VMs", value=True)
@@ -900,8 +930,9 @@ async def pools_page():
                 submit = ui.button("Create", icon="add").props("unelevated no-caps")
 
         async def create():
-            if not name.value or not image.value:
-                return status.set_text("Name and image are required")
+            numbers = (cpu, memory, disk, timeout, idle_timeout, warm, maximum)
+            if not name.value or not image.value or any(field.value is None for field in numbers):
+                return status.set_text("Fill in every field. Only Ports is optional.")
             submit.disable()
             try:
                 await request("POST", "/v1/pools", json={
@@ -941,15 +972,7 @@ async def pools_page():
 
     create_button.on_click(open_create)
     delete_button.on_click(delete_selected)
-    await safe_refresh()
-
-
-async def read_upload(event):
-    """Return (name, bytes) from a NiceGUI upload event across NiceGUI versions."""
-    file = getattr(event, "file", None)
-    if file is not None:
-        return file.name, await file.read()
-    return event.name, event.content.read()
+    on_page_open(safe_refresh)
 
 
 def install_dialog(on_installed):
@@ -970,7 +993,7 @@ def install_dialog(on_installed):
             install_button.set_visibility(False)
 
         async def uploaded(event):
-            name, data = await read_upload(event)
+            name, data = event.file.name, await event.file.read()
             status.set_text(f"Checking {name}…")
             review.clear()
             try:
@@ -1042,27 +1065,28 @@ def install_dialog(on_installed):
 @ui.page("/plugins")
 async def plugins_page():
     with await layout("plugins"):
-        with ui.row().classes("items-center w-full"):
-            ui.label("Plugins").classes("section-title")
+        with ui.row().classes("toolbar"):
+            ui.label("Plugins add workload types to this cluster. Click a plugin to manage it.") \
+                .classes("text-sm muted")
             ui.space()
             install_button = ui.button("Install plugin", icon="add").props("unelevated no-caps color=primary")
-        ui.label("Plugins add workload types to this cluster. Click a plugin to manage it.") \
-            .classes("text-sm muted")
         plugins = table([
             {"headerName": "Plugin", "field": "name", "minWidth": 140},
             {"headerName": "Version", "field": "version", "maxWidth": 120},
             {"headerName": "Status", "field": "status", "maxWidth": 130, ":cellRenderer": "statusRenderer"},
             {"headerName": "Enabled", "field": "enabled_text", "maxWidth": 110},
             {"headerName": "Previous", "field": "previous", "maxWidth": 120},
-            {"headerName": "Installed", "field": "installed"},
+            {"headerName": "Installed", "field": "installed", "tooltipField": "installed_at"},
             {"headerName": "Description", "field": "description", "minWidth": 260},
         ], selection=True, row_key="name")
+    live = LiveRows(plugins, "name")
 
     async def refresh():
         data = await request("GET", "/v1/plugins")
-        set_rows(plugins, [{**plugin, "previous": plugin.get("previous_version") or "—",
-                            "enabled_text": "Yes" if plugin["enabled"] else "No",
-                            "installed": stamp(plugin["installed_at_ms"])} for plugin in data])
+        live.show([{**plugin, "previous": plugin.get("previous_version") or "—",
+                    "enabled_text": "Yes" if plugin["enabled"] else "No",
+                    "installed": ago(plugin["installed_at_ms"]),
+                    "installed_at": stamp(plugin["installed_at_ms"])} for plugin in data])
 
     async def installed():
         await refresh()
@@ -1125,11 +1149,14 @@ async def plugins_page():
 
     install_button.on_click(lambda: install_dialog(installed).open())
     plugins.classes("clickable-grid").on("cellClicked", manage, ["data"])
-    try:
-        await refresh()
-    except Exception as error:
-        notify_error(error)
-    ui.timer(2, refresh)
+
+    async def safe_refresh():
+        try:
+            await refresh()
+        except Exception as error:
+            notify_error(error)
+
+    on_page_open(safe_refresh, every=2)
 
 
 @ui.page("/plugin/{name}")
@@ -1142,12 +1169,7 @@ async def plugin_page(name: str):
 @ui.page("/vms")
 async def vms_page():
     with await layout("vms"):
-        with ui.row().classes("items-center w-full"):
-            ui.label("MicroVMs").classes("section-title")
-            ui.space()
-            ui.label("Live inventory · 1 second").classes("text-xs muted")
         vms = table([
-            {"headerName": "ID", "field": "short", "maxWidth": 130, "cellClass": "mono"},
             {"headerName": "Status", "field": "status", "maxWidth": 120, ":cellRenderer": "statusRenderer"},
             {"headerName": "Owner", "field": "resource", "minWidth": 150},
             {"headerName": "Pool", "field": "pool_name", "minWidth": 150},
@@ -1158,14 +1180,10 @@ async def vms_page():
             {"headerName": "CPU", "field": "cpu", "maxWidth": 110},
             {"headerName": "Memory", "field": "memory", "maxWidth": 130},
             {"headerName": "PID", "field": "pid", "maxWidth": 100},
-            {"headerName": "Task", "field": "short_task", "cellClass": "mono"},
         ], row_key="id")
-
-    known = {}
-    initialized = False
+    live = LiveRows(vms, "id")
 
     async def refresh():
-        nonlocal known, initialized
         try:
             data, pools = await asyncio.gather(
                 request("GET", "/v1/vms"), request("GET", "/v1/pools")
@@ -1173,7 +1191,6 @@ async def vms_page():
             pools = {pool["name"]: pool for pool in pools}
             rows = [{
                 "id": vm["id"],
-                "short": vm["id"][:8],
                 "status": vm["status"],
                 "resource": owner_label(pools.get(vm["pool"], {}).get("managed_by")),
                 "pool_name": pools.get(vm["pool"], {}).get("display_name") or vm["pool"],
@@ -1184,29 +1201,12 @@ async def vms_page():
                 "cpu": f'{vm["cpu_millis"] / 1000:g} cores',
                 "memory": f'{vm["memory_mib"]} MiB',
                 "pid": vm["pid"] or "—",
-                "short_task": (vm.get("task") or "—")[:8],
             } for vm in data]
-            current = {row["id"]: row for row in rows}
-            if not initialized:
-                set_rows(vms, rows)
-                known = current
-                initialized = True
-                return
-            transaction = {
-                "add": [row for key, row in current.items() if key not in known],
-                "update": [row for key, row in current.items() if key in known and row != known[key]],
-                "remove": [row for key, row in known.items() if key not in current],
-            }
-            with vms.props.suspend_updates():
-                vms.options["rowData"] = rows
-            if any(transaction.values()):
-                vms.run_grid_method("applyTransaction", transaction)
-            known = current
+            live.show(rows)
         except Exception as error:
             notify_error(error)
 
-    await refresh()
-    ui.timer(1, refresh)
+    on_page_open(refresh, every=1)
 
 
 KEY_EXPIRY = {"Never": None, "30 days": 30, "90 days": 90, "1 year": 365}
@@ -1254,7 +1254,7 @@ def show_new_key(key, title):
         ui.code(example, language="bash").classes("json-code w-full")
         with ui.row().classes("w-full justify-end"):
             ui.button("Copy key", icon="content_copy",
-                      on_click=lambda: (copy_text(key["key"]), ui.notify("Key copied"))) \
+                      on_click=lambda: (copy_text(key["key"]), notify_info("Key copied"))) \
                 .props("outline no-caps")
             ui.button("Done", on_click=dialog.close).props("unelevated no-caps color=primary")
     dialog.open()
@@ -1263,13 +1263,12 @@ def show_new_key(key, title):
 @ui.page("/keys")
 async def keys_page():
     with await layout("keys"):
-        with ui.row().classes("items-center w-full"):
-            ui.label("API keys").classes("section-title")
+        with ui.row().classes("toolbar"):
+            ui.label("Every call to the public API needs a key: Authorization: Bearer <key>. "
+                     "A key opens the core API, chosen plugins, or everything. Click a key to manage it.") \
+                .classes("text-sm muted")
             ui.space()
             create_button = ui.button("Create key", icon="add").props("unelevated no-caps color=primary")
-        ui.label("Every call to the public API needs a key: Authorization: Bearer <key>. "
-                 "A key opens the core API, chosen plugins, or everything. Click a key to manage it.") \
-            .classes("text-sm muted")
         keys = table([
             {"headerName": "Name", "field": "name", "minWidth": 160},
             {"headerName": "Key", "field": "shown", "minWidth": 150},
@@ -1277,8 +1276,9 @@ async def keys_page():
             {"headerName": "Status", "field": "status", "maxWidth": 130, ":cellRenderer": "statusRenderer"},
             {"headerName": "Last used", "field": "last_used", "minWidth": 150},
             {"headerName": "Expires", "field": "expires", "minWidth": 190},
-            {"headerName": "Created", "field": "created", "minWidth": 190},
+            {"headerName": "Created", "field": "created", "tooltipField": "created_at", "minWidth": 150},
         ], selection=True, row_key="id")
+    live = LiveRows(keys, "id")
     state = {"keys": [], "plugins": []}
 
     async def refresh():
@@ -1286,13 +1286,14 @@ async def keys_page():
             state["keys"], plugins = await asyncio.gather(
                 request("GET", "/v1/keys"), request("GET", "/v1/plugins"))
             state["plugins"] = [plugin["name"] for plugin in plugins]
-            set_rows(keys, [{
+            live.show([{
                 "id": key["id"], "name": key["name"], "shown": f'{key["prefix"]}…',
                 "access": ", ".join(scope_label(scope, state["plugins"]) for scope in key["scopes"]),
                 "status": key_status(key),
                 "last_used": ago(key["last_used_at_ms"]) if key.get("last_used_at_ms") else "Never",
                 "expires": stamp(key["expires_at_ms"]) if key.get("expires_at_ms") else "Never",
-                "created": stamp(key["created_at_ms"]),
+                "created": ago(key["created_at_ms"]),
+                "created_at": stamp(key["created_at_ms"]),
             } for key in state["keys"]])
         except Exception as error:
             notify_error(error)
@@ -1304,11 +1305,13 @@ async def keys_page():
                 ui.space()
                 ui.button(icon="close", on_click=dialog.close).props("flat round")
             name = ui.input("Name", placeholder="jobsites scraper").classes("w-full")
-            expiry = ui.select(list(KEY_EXPIRY), value="Never", label="Expires").classes("w-48")
+            expiry = ui.select(list(KEY_EXPIRY), label="Expires").classes("w-48")
             ui.label("Access").classes("section-title")
             scopes = scope_picker(state["plugins"])
 
             async def submit():
+                if not expiry.value:
+                    return ui.notify("Choose when the key expires", type="warning")
                 expires = KEY_EXPIRY[expiry.value]
                 try:
                     key = await request("POST", "/v1/keys", json={
@@ -1397,150 +1400,162 @@ async def keys_page():
 
     create_button.on_click(create)
     keys.on("cellClicked", manage, ["data"])
-    await refresh()
-    ui.timer(5, refresh)
+    on_page_open(refresh, every=5)
 
 
 @ui.page("/settings")
 async def settings_page():
-    with await layout("settings"):
-        storage = await request("GET", "/v1/settings/storage")
-        with ui.card().classes("panel"):
-            ui.label("Task storage").classes("section-title")
-            ui.label("Completed tasks are a temporary buffer and may be evicted early when full.") \
-                .classes("text-sm muted")
-            with ui.row().classes("items-end w-full"):
-                retention = ui.number("Retention", value=storage["retention_hours"],
-                                      min=1, max=24, suffix="hours").classes("w-48")
-                limit = ui.number("Maximum storage", value=storage["max_storage_bytes"] / 1024**3,
-                                  min=.1, step=.1, suffix="GiB").classes("w-56")
-                save_storage = ui.button("Save", icon="save").props("unelevated no-caps color=primary")
-            usage = ui.label(
-                f'{size(storage["used_storage_bytes"])} used of {size(storage["max_storage_bytes"])}'
-            ).classes("text-sm muted")
+    content = await layout("settings")
 
-            async def update_storage():
-                save_storage.disable()
-                try:
-                    updated = await request("PUT", "/v1/settings/storage", json={
-                        "retention_hours": int(retention.value),
-                        "max_storage_bytes": round(float(limit.value) * 1024**3),
-                    })
-                    usage.text = (
-                        f'{size(updated["used_storage_bytes"])} used of '
-                        f'{size(updated["max_storage_bytes"])}'
-                    )
-                    ui.notify("Storage settings saved", type="positive")
-                except Exception as error:
-                    notify_error(error)
-                finally:
-                    save_storage.enable()
+    async def load():
+        try:
+            with content:
+                await settings_cards()
+        except Exception as error:
+            notify_error(error)
 
-            save_storage.on_click(update_storage)
-        with ui.card().classes("panel"):
-            ui.label("Join nodes").classes("section-title")
-            ui.label("Generate a single-use command for an existing Scraperack installation.") \
-                .classes("text-sm muted")
-            with ui.row().classes("items-end w-full"):
-                controller_url = ui.input(
-                    "Controller URL",
-                    value=app.storage.general.get("public_controller", PUBLIC_CONTROLLER),
-                    placeholder="http://scraperack.example.com:7070",
-                ).classes("grow")
-                node_name = ui.input("Node name", placeholder="Defaults to its hostname").classes("w-64")
-                generate = ui.button("Generate command", icon="add_link").props(
-                    "unelevated no-caps color=primary"
-                )
-            command = ui.textarea("Join command").props("readonly autogrow").classes("w-full")
-            command.set_visibility(False)
-            with ui.row().classes("items-center w-full"):
-                join_status = ui.label().classes("text-sm muted")
-                ui.space()
-                copy = ui.button("Copy", icon="content_copy").props("outline no-caps")
-                copy.set_visibility(False)
-            current = {"id": None, "expires": 0}
+    on_page_open(load)
 
-            async def create_token():
-                url = controller_url.value.strip().rstrip("/")
-                if not url.startswith(("http://", "https://")):
-                    return ui.notify("Enter a complete HTTP or HTTPS controller URL", type="warning")
-                generate.disable()
-                try:
-                    token = await request("POST", "/v1/join-tokens")
-                    parts = ["sudo scraperack join", "--controller", shlex.quote(url),
-                             "--token", shlex.quote(token["token"])]
-                    if node_name.value.strip():
-                        parts.extend(("--name", shlex.quote(node_name.value.strip())))
-                    command.value = " ".join(parts)
-                    command.set_visibility(True)
-                    copy.set_visibility(True)
-                    current.update(id=token["id"], expires=token["expires_at_ms"])
-                    app.storage.general["public_controller"] = url
-                except Exception as error:
-                    notify_error(error)
-                finally:
-                    generate.enable()
 
-            async def token_status():
-                if not current["id"]:
-                    return
-                try:
-                    token = await request("GET", f'/v1/join-tokens/{current["id"]}')
-                    if token["status"] == "pending":
-                        remaining = max(0, (token["expires_at_ms"] - int(time.time() * 1000)) // 1000)
-                        join_status.text = f'Pending · expires in {remaining // 60}:{remaining % 60:02d}'
-                    else:
-                        join_status.text = token["status"].title()
-                        current["id"] = None
-                except Exception as error:
-                    join_status.text = f"Unavailable: {error}"
+async def settings_cards():
+    storage = await request("GET", "/v1/settings/storage")
+    with ui.card().classes("panel"):
+        ui.label("Task storage").classes("section-title")
+        ui.label("Completed tasks are a temporary buffer and may be evicted early when full.") \
+            .classes("text-sm muted")
+        with ui.row().classes("items-end w-full"):
+            retention = ui.number("Retention", value=storage["retention_hours"],
+                                  min=1, max=24, suffix="hours").classes("w-48")
+            limit = ui.number("Maximum storage", value=storage["max_storage_bytes"] / 1024**3,
+                              min=.1, step=.1, suffix="GiB").classes("w-56")
+            save_storage = ui.button("Save", icon="save").props("unelevated no-caps color=primary")
+        usage = ui.label(
+            f'{size(storage["used_storage_bytes"])} used of {size(storage["max_storage_bytes"])}'
+        ).classes("text-sm muted")
 
-            generate.on_click(create_token)
-            copy.on_click(lambda: copy_text(command.value))
-            ui.timer(1, token_status)
-        with ui.card().classes("panel"):
-            ui.label("Display timezone").classes("section-title")
-            ui.label("Every date and time in the GUI and in plugin pages uses this timezone.")                 .classes("text-sm muted")
+        async def update_storage():
+            save_storage.disable()
             try:
-                display.update(await request("GET", "/v1/settings/timezone"))
+                updated = await request("PUT", "/v1/settings/storage", json={
+                    "retention_hours": int(retention.value),
+                    "max_storage_bytes": round(float(limit.value) * 1024**3),
+                })
+                usage.text = (
+                    f'{size(updated["used_storage_bytes"])} used of '
+                    f'{size(updated["max_storage_bytes"])}'
+                )
+                ui.notify("Storage settings saved", type="positive")
             except Exception as error:
                 notify_error(error)
-            zone = ui.select(sorted(available_timezones()), value=display["timezone"],
-                             label="Timezone", with_input=True).classes("w-80")
-            clock = ui.label().classes("text-sm mono")
+            finally:
+                save_storage.enable()
 
-            def update_clock():
-                clock.text = datetime.now(ZoneInfo(display["timezone"])).strftime("%Y-%m-%d %H:%M:%S %Z")
+        save_storage.on_click(update_storage)
+    with ui.card().classes("panel"):
+        ui.label("Join nodes").classes("section-title")
+        ui.label("Generate a single-use command for an existing Scraperack installation.") \
+            .classes("text-sm muted")
+        with ui.row().classes("items-end w-full"):
+            controller_url = ui.input(
+                "Controller URL",
+                value=app.storage.general.get("public_controller", PUBLIC_CONTROLLER),
+                placeholder="http://scraperack.example.com:7070",
+            ).classes("grow")
+            node_name = ui.input("Node name", placeholder="Defaults to its hostname").classes("w-64")
+            generate = ui.button("Generate command", icon="add_link").props(
+                "unelevated no-caps color=primary"
+            )
+        command = ui.textarea("Join command").props("readonly rows=3").classes("w-full")
+        command.set_visibility(False)
+        with ui.row().classes("items-center w-full"):
+            join_status = ui.label().classes("text-sm muted")
+            ui.space()
+            copy = ui.button("Copy", icon="content_copy").props("outline no-caps")
+            copy.set_visibility(False)
+        current = {"id": None, "expires": 0}
 
-            async def save_timezone():
-                if not zone.value or zone.value == display["timezone"]:
-                    return
-                try:
-                    display.update(await request("PUT", "/v1/settings/timezone",
-                                                 json={"timezone": zone.value}))
-                    ui.notify(f"Timezone set to {zone.value}", type="positive")
-                except Exception as error:
-                    notify_error(error)
-                update_clock()
-
-            zone.on_value_change(save_timezone)
-            update_clock()
-            ui.timer(1, update_clock)
-        with ui.card().classes("panel"):
-            ui.label("Controller").classes("section-title")
-            ui.label(CONTROLLER).classes("mono")
-            status = ui.label("Checking…").classes("text-sm muted")
+        async def create_token():
+            url = controller_url.value.strip().rstrip("/")
+            if not url.startswith(("http://", "https://")):
+                return ui.notify("Enter a complete HTTP or HTTPS controller URL", type="warning")
+            generate.disable()
             try:
-                health = await request("GET", "/health")
-                status.text = "Connected" if health.get("ok") else "Unexpected response"
-                status.classes("status-ready")
+                token = await request("POST", "/v1/join-tokens")
+                parts = ["sudo scraperack join", "--controller", shlex.quote(url),
+                         "--token", shlex.quote(token["token"])]
+                if node_name.value.strip():
+                    parts.extend(("--name", shlex.quote(node_name.value.strip())))
+                command.value = " ".join(parts)
+                command.set_visibility(True)
+                copy.set_visibility(True)
+                current.update(id=token["id"], expires=token["expires_at_ms"])
+                app.storage.general["public_controller"] = url
             except Exception as error:
-                status.text = f"Unavailable: {error}"
-                status.classes("status-error")
-            ui.separator()
-            ui.label("The controller URL is set with SCRAPERACK_URL when the GUI service starts.") \
-                .classes("text-sm muted")
+                notify_error(error)
+            finally:
+                generate.enable()
+
+        async def token_status():
+            if not current["id"]:
+                return
+            try:
+                token = await request("GET", f'/v1/join-tokens/{current["id"]}')
+                if token["status"] == "pending":
+                    remaining = max(0, (token["expires_at_ms"] - int(time.time() * 1000)) // 1000)
+                    join_status.text = f'Pending · expires in {remaining // 60}:{remaining % 60:02d}'
+                else:
+                    join_status.text = token["status"].title()
+                    current["id"] = None
+            except Exception as error:
+                join_status.text = f"Unavailable: {error}"
+
+        generate.on_click(create_token)
+        copy.on_click(lambda: copy_text(command.value))
+        ui.timer(1, token_status)
+    with ui.card().classes("panel"):
+        ui.label("Display timezone").classes("section-title")
+        ui.label("Every date and time in the GUI and in plugin pages uses this timezone.")                 .classes("text-sm muted")
+        try:
+            display.update(await request("GET", "/v1/settings/timezone"))
+        except Exception as error:
+            notify_error(error)
+        zone = ui.select(sorted(available_timezones()), value=display["timezone"],
+                         label="Timezone", with_input=True).classes("w-80")
+        clock = ui.label().classes("text-sm mono")
+
+        def update_clock():
+            clock.text = datetime.now(ZoneInfo(display["timezone"])).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+        async def save_timezone():
+            if not zone.value or zone.value == display["timezone"]:
+                return
+            try:
+                display.update(await request("PUT", "/v1/settings/timezone",
+                                             json={"timezone": zone.value}))
+                ui.notify(f"Timezone set to {zone.value}", type="positive")
+            except Exception as error:
+                notify_error(error)
+            update_clock()
+
+        zone.on_value_change(save_timezone)
+        update_clock()
+        ui.timer(1, update_clock)
+    with ui.card().classes("panel"):
+        ui.label("Controller").classes("section-title")
+        ui.label(CONTROLLER).classes("mono")
+        status = ui.label("Checking…").classes("text-sm muted")
+        try:
+            health = await request("GET", "/health")
+            status.text = "Connected" if health.get("ok") else "Unexpected response"
+            status.classes("status-ready")
+        except Exception as error:
+            status.text = f"Unavailable: {error}"
+            status.classes("status-error")
+        ui.separator()
+        ui.label("The controller URL is set with SCRAPERACK_URL when the GUI service starts.") \
+            .classes("text-sm muted")
 
 
-ui.run(host="0.0.0.0", port=int(os.getenv("SCRAPERACK_GUI_PORT", "8080")),
-       title="Scraperack", favicon="⚡", reload=False, show=False)
+if __name__ in {"__main__", "__mp_main__"}:
+    ui.run(host="0.0.0.0", port=int(os.getenv("SCRAPERACK_GUI_PORT", "8080")), title="Scraperack", favicon="⚡",
+           storage_secret="cibaejmi", dark=True, reload=True, show=False)
