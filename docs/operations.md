@@ -73,8 +73,9 @@ unused images and pools to free it; nodes remove snapshots of pools that no long
 |---|---|
 | Tasks stay `queued` | Is the pool `ready` (image and disks on a node)? Is it at `max_instances`? Does a node have room for one VM of that size? |
 | A pool never becomes ready | `journalctl -u scraperack-node`: snapshot errors, executor that never opened its socket, failing preload |
-| `image is still distributing` | Wait for **Images** to show it on every ready node |
-| Node stuck `syncing` | It is still downloading images or disks; check its free space |
+| Node stuck `syncing` | It is still downloading the images or disks of its pools; check its free space. It already runs pools whose artifacts it holds |
+| Node shows `offline` | It has not reported for 15 s; its running tasks fail after 60 s. Delete it if it is gone for good |
+| Node shows `drained` | It was drained and runs nothing; delete it, or set `draining` back to `false` |
 | No network inside VMs | `network` must be on for the pool; `systemctl status scraperack-dns`; `sysctl net.ipv4.ip_forward` |
 | Slow VM starts, node log says `/dev/userfaultfd is not usable` | The node service gives group `kvm` access to `/dev/userfaultfd` (Linux 6.1+); check `ls -l /dev/userfaultfd` |
 | 507 on submit | Task storage is full of active tasks; raise the limit or lower concurrency |

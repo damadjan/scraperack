@@ -41,7 +41,7 @@ The Python client [`scraperack`](sdk.md) wraps all of these.
 
 | Method and path | Body / query | Result |
 |---|---|---|
-| `GET /v1/images` | | Images with `ready` |
+| `GET /v1/images` | | Images with `nodes`, how many nodes hold each |
 | `POST /v1/images/import` | `{name, reference, username?, password?}` | Image (blocks until converted) |
 | `POST /v1/images/imports` | same as above | 202, import job (runs in the background) |
 | `GET /v1/images/imports` | | Import jobs, newest first, without logs |
@@ -54,7 +54,7 @@ The Python client [`scraperack`](sdk.md) wraps all of these.
 
 | Method and path | Body / query | Result |
 |---|---|---|
-| `GET /v1/pools` | | Pools with `ready` |
+| `GET /v1/pools` | | Pools with `ready`: an online, non-draining node has their image and disks |
 | `POST /v1/pools` | Pool ([fields](images-and-pools.md#pools)) | 201, pool |
 | `GET /v1/pools/{name}` | | Pool |
 | `PUT /v1/pools/{name}` | Full pool | Pool; VM-affecting changes bump `revision` |
@@ -65,7 +65,7 @@ The Python client [`scraperack`](sdk.md) wraps all of these.
 
 | Method and path | Body / query | Result |
 |---|---|---|
-| `GET /v1/disks` | | Disks with `ready` |
+| `GET /v1/disks` | | Disks with `nodes`, how many nodes hold each |
 | `POST /v1/disks` | Raw ext4 bytes | 201, `{key, sha256, size, owner}` |
 | `DELETE /v1/disks/{key}` | | 204; refused while a pool uses it |
 
@@ -102,10 +102,13 @@ See [Tasks](tasks.md).
 | Method and path | Body / query | Result |
 |---|---|---|
 | `GET /v1/vms` | | Live microVMs with node, IP, published ports, current task |
-| `GET /v1/nodes` | | Nodes with capacity, usage, images, disks, VMs |
+| `GET /v1/nodes` | | Nodes with zone, capacity, usage, images, disks, VMs, `online`, `draining`, and `drained` |
 | `GET /v1/capacity` | | Worker usage, VM pools, and plugin capacity reports for the homepage |
-| `PUT /v1/nodes/{id}` | `{vm_start_concurrency}` | Node |
-| `DELETE /v1/nodes/{id}` | | 204; 409 while it runs tasks |
+| `PATCH /v1/nodes/{id}` | `{vm_start_concurrency?, draining?}` | Node |
+| `DELETE /v1/nodes/{id}` | | 204; 409 while an online node runs tasks (drain it first). An offline node's assigned tasks queue again and its running tasks fail |
+| `GET /v1/zones` | | `[{name, priority, nodes}]`: zones of nodes and zones with settings |
+| `PUT /v1/zones/{name}` | `{priority}` | Zone settings; lower priority gets work first |
+| `DELETE /v1/zones/{name}` | | 204; forgets the settings, the zone keeps priority 0 |
 | `POST /v1/join-tokens` | | `{id, token, expires_at_ms, status}`; single-use, 10 minutes |
 | `GET /v1/join-tokens/{id}` | | Whether the token was used |
 | `GET /v1/settings/storage` | | `{retention_hours, max_storage_bytes, used_storage_bytes}` |

@@ -52,9 +52,9 @@ pools into Python environments and tasks into executions. See
 ## A task, end to end
 
 1. A client (usually a plugin SDK) sends `POST /v1/tasks` with a pool name and payload.
-2. The controller stores it, then assigns it to a ready node that has the pool's image and
-   disks, preferring nodes with an idle VM of that pool, round-robin among equals. If the
-   pool is at `max_instances` the task waits in the queue, or is rejected with `queue: false`.
+2. The controller stores it, then assigns it to an online, non-draining node that has the
+   pool's image and disks (see [Scheduling](#scheduling-and-capacity)). If the pool is at
+   `max_instances` the task waits in the queue, or is rejected with `queue: false`.
 3. The node takes an idle VM, or restores one from the pool snapshot in a few hundred
    milliseconds, and sends the payload over vsock to the guest agent.
 4. The guest agent passes it to the executor and returns its reply.
@@ -67,6 +67,35 @@ pools into Python environments and tasks into executions. See
 Each node advertises CPU (millicores) and memory (MiB). A pool's VM must fit on a node, but
 the sum of VMs is not capped: overcommit is managed by the pool owner through
 `max_instances`. Idle VMs count against their node until they expire.
+
+The scheduler packs work into as few nodes as possible. Among the nodes that can run the
+pool it picks, in order:
+
+1. a node where the VM fits in free memory (or that has an idle VM of the pool),
+2. in the zone with the lowest priority,
+3. with an idle VM of the pool,
+4. with the least free memory, so the other nodes empty out.
+
+When no node has room, the least overcommitted node in the lowest-priority zone takes the
+task. Warm VMs are kept in the lowest-priority zone that can run the pool.
+
+**Zones.** Every node is in one zone, set when it starts (`--zone`, `SCRAPERACK_NODE_ZONE`,
+default `default`). `PUT /v1/zones/{name} {"priority": 10}` makes a zone overflow capacity:
+its nodes get work only when the zones with lower priority are full.
+
+**Draining.** `PATCH /v1/nodes/{id} {"draining": true}` stops new tasks and warm VMs on a
+node; idle VMs stop and running tasks finish. `GET /v1/nodes` shows `drained: true` once
+nothing runs, and the node can then be deleted. `{"draining": false}` takes work again.
+
+**Lost nodes.** A node that has not reported for 15 s gets no tasks, and tasks assigned to
+it but not yet picked up queue again. After 60 s its running tasks fail (volume tasks queue
+again and wait for their volume's node). The controller also ends any running task 60 s
+after its pool's timeout, in case its node never reports it.
+
+**Images and disks.** A node fetches only the images and disks of the pools it can run,
+those with queued tasks first, and runs a pool's tasks as soon as it holds that pool's
+artifacts. It is `ready` once it holds all of them, `syncing` until then. Downloads and
+snapshot builds run beside the heartbeat and task pickup, so they never delay either.
 
 Tasks with a [volume](volumes.md) are the exception: they run where their volume is, and
 when that node's reserved memory would exceed its total, the volume first moves to a node

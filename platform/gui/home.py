@@ -218,9 +218,10 @@ def node_html(node):
     else:
         meters.append(missing("Disk", "Update the node to report disk use"))
     vms = f'{node["running"]:,} running · {node["idle"]:,} warm'
-    level = "" if node["status"] == "ready" else "warm"
+    state = "Draining" if node["draining"] else node["status"].title()
+    level = "" if node["status"] == "ready" and not node["draining"] else "warm"
     return (f'<article class="home-node {level}"><header><h3>{name}</h3>'
-            f'<span>{escape(node["status"].title())} · {vms}</span></header>'
+            f'<span>{escape(node["zone"])} · {escape(state)} · {vms}</span></header>'
             f'<div class="home-meters">{"".join(meters)}</div></article>')
 
 

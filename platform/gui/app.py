@@ -334,8 +334,10 @@ async def nodes_page():
             ui.label("Cluster nodes").classes("section-title")
             ui.space()
             ui.label("Live · 1 second").classes("text-xs muted")
+            zones_button = ui.button("Zones", icon="public").props("outline no-caps")
         nodes = table([
             {"headerName": "Name", "field": "name"},
+            {"headerName": "Zone", "field": "zone", "maxWidth": 160},
             {"headerName": "Status", "field": "status", "maxWidth": 120, ":cellRenderer": "statusRenderer"},
             {"headerName": "CPU allocation", "field": "cpu", "minWidth": 210},
             {"headerName": "RAM allocation", "field": "memory", "minWidth": 230},
@@ -354,7 +356,8 @@ async def nodes_page():
         try:
             data = await request("GET", "/v1/nodes")
             rows = [
-                {"id": node["id"], "name": node["name"], "status": node["status"],
+                {"id": node["id"], "name": node["name"], "zone": node["zone"],
+                 "status": node_state(node), "draining": node["draining"],
                  "cpu_millis": node["cpu_millis"],
                  "cpu": f'{node["used_cpu_millis"] / 1000:g} / {node["cpu_millis"] / 1000:g} cores · '
                         f'{(node["used_cpu_millis"] / node["cpu_millis"] * 100 if node["cpu_millis"] else 0):.0f}%',
@@ -405,7 +408,7 @@ async def nodes_page():
 
             async def save_settings():
                 try:
-                    await request("PUT", f'/v1/nodes/{selected["id"]}', json={
+                    await request("PATCH", f'/v1/nodes/{selected["id"]}', json={
                         "vm_start_concurrency": int(concurrency.value),
                     })
                     dialog.close()
@@ -434,17 +437,87 @@ async def nodes_page():
                 except Exception as error:
                     notify_error(error)
 
+            async def set_draining(draining):
+                try:
+                    await request("PATCH", f'/v1/nodes/{selected["id"]}', json={"draining": draining})
+                    dialog.close()
+                    ui.notify(f'{"Draining" if draining else "Resumed"} {selected["name"]}',
+                              type="positive")
+                    await refresh()
+                except Exception as error:
+                    notify_error(error)
+
+            ui.label("Draining stops new tasks and warm microVMs on this node; running tasks "
+                     "finish. Revoke it once it is drained.").classes("text-sm muted")
             with ui.row().classes("w-full items-center"):
                 ui.button("Revoke", icon="link_off", color="negative", on_click=revoke) \
                     .props("outline no-caps")
+                if selected["draining"]:
+                    ui.button("Resume", icon="play_arrow", on_click=lambda: set_draining(False)) \
+                        .props("outline no-caps")
+                else:
+                    ui.button("Drain", icon="pause", on_click=lambda: set_draining(True)) \
+                        .props("outline no-caps")
                 ui.space()
                 ui.button("Cancel", on_click=dialog.close).props("flat no-caps")
                 ui.button("Save", on_click=save_settings).props("no-caps")
         dialog.open()
 
+    async def open_zones():
+        try:
+            zones = await request("GET", "/v1/zones")
+        except Exception as error:
+            notify_error(error)
+            return
+        with ui.dialog() as dialog, ui.card().classes("detail-dialog"):
+            with ui.row().classes("items-center w-full"):
+                ui.label("Zones").classes("section-title")
+                ui.space()
+                ui.button(icon="close", on_click=dialog.close).props("flat round")
+            ui.label("Nodes join a zone with --zone. Tasks and warm microVMs go to the zone "
+                     "with the lowest priority first; other zones take the overflow.") \
+                .classes("text-sm muted")
+            inputs = {}
+            for zone in zones:
+                with ui.row().classes("w-full items-center no-wrap"):
+                    ui.label(zone["name"]).classes("grow mono")
+                    ui.label(f'{zone["nodes"]} node{"" if zone["nodes"] == 1 else "s"}') \
+                        .classes("text-sm muted")
+                    inputs[zone["name"]] = (zone["priority"], ui.number(
+                        "Priority", value=zone["priority"], step=1, precision=0).classes("w-32"))
+
+            async def save_zones():
+                try:
+                    for name, (current, field) in inputs.items():
+                        if int(field.value or 0) != current:
+                            await request("PUT", f"/v1/zones/{name}",
+                                          json={"priority": int(field.value or 0)})
+                    dialog.close()
+                    ui.notify("Saved zone priorities", type="positive")
+                except Exception as error:
+                    notify_error(error)
+
+            with ui.row().classes("w-full"):
+                ui.space()
+                ui.button("Cancel", on_click=dialog.close).props("flat no-caps")
+                ui.button("Save", on_click=save_zones).props("no-caps")
+        dialog.open()
+
+    zones_button.on_click(open_zones)
     nodes.classes("clickable-grid").on("cellClicked", settings, ["data"])
     await refresh()
     ui.timer(1, refresh)
+
+
+def node_state(node):
+    """What the node list shows: offline, drained, draining, or its sync status."""
+    if not node["online"]:
+        return "offline"
+    if node["drained"]:
+        return "drained"
+    if node["draining"]:
+        return "draining"
+    return node["status"]
 
 
 def import_detail(job):
@@ -460,9 +533,7 @@ def import_detail(job):
 
 
 def image_status(image):
-    if not image["compatible"]:
-        return "incompatible"
-    return "ready" if image["ready"] else "distributing"
+    return "ready" if image["compatible"] else "incompatible"
 
 
 def image_rows(images, imports):
@@ -689,7 +760,8 @@ async def images_page():
                 ui.button(icon="close", on_click=dialog.close).props("flat round")
             with ui.element("div").classes("detail-grid w-full"):
                 detail_card("Size", size(image["size"]))
-                detail_card("Distributed", "On every node" if image["ready"] else "Syncing to nodes")
+                detail_card("Nodes", f'On {image["nodes"]} node{"" if image["nodes"] == 1 else "s"} '
+                                     "(nodes fetch the images their pools use)")
                 detail_card("Source", job["reference"] if job else "", "mono")
                 detail_card("ID", image["id"], "mono")
             with ui.element("div").classes("payload-grid"):
@@ -806,7 +878,7 @@ async def pools_page():
                 .classes("text-sm muted")
             with ui.row().classes("w-full no-wrap"):
                 name = ui.input("Name").classes("grow")
-                image = ui.select({item["id"]: item["name"] for item in images_data if item["ready"]},
+                image = ui.select({item["id"]: item["name"] for item in images_data if item["compatible"]},
                                   label="Image").classes("grow")
             with ui.row().classes("w-full no-wrap"):
                 cpu = ui.number("CPU cores", value=1, min=0.01, step=0.05).classes("grow")

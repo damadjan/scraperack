@@ -32,9 +32,9 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::cluster::{
-    Cluster, Disk, HostMemory, HostUsage, Image, ImageKind, JoinToken, MicroVm, NODE_ONLINE_MS,
-    Node, NodeStatus, Pool, StopMode, Task, TaskMetrics, TaskStatus, TaskView, VmStatus, Volume,
-    Work,
+    Cluster, DEFAULT_ZONE, Disk, HostMemory, HostUsage, Image, ImageKind, JoinToken, MicroVm, Node,
+    NodeStatus, Pool, StopMode, Task, TaskMetrics, TaskStatus, TaskView, VmStatus, Volume, Work,
+    Zone,
 };
 use crate::keys;
 use crate::plugins::{self, Plugins};
@@ -170,6 +170,16 @@ pub async fn serve(
             }
         }
     });
+    let expiry = app.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            if let Err(error) = expire_tasks(&expiry).await {
+                tracing::error!(%error, "task expiry failed");
+            }
+        }
+    });
     let router = router(app.clone());
     app.plugins.set_router(router.clone());
     let plugins = app.plugins.clone();
@@ -279,7 +289,12 @@ fn router(app: App) -> Router {
         .route("/v1/nodes", get(list_nodes))
         .route(
             "/v1/nodes/{id}",
-            axum::routing::put(update_node).delete(delete_node),
+            axum::routing::patch(update_node).delete(delete_node),
+        )
+        .route("/v1/zones", get(list_zones))
+        .route(
+            "/v1/zones/{name}",
+            axum::routing::put(update_zone).delete(delete_zone),
         )
         .route(
             "/v1/settings/storage",
@@ -309,11 +324,6 @@ fn router(app: App) -> Router {
         .route("/internal/join", post(join_cluster))
         .route("/internal/local-join", post(local_join))
         .route(
-            "/internal/nodes/{id}/images/{image}/ready",
-            post(image_ready),
-        )
-        .route("/internal/nodes/{id}/disks/{key}/ready", post(disk_ready))
-        .route(
             "/internal/nodes/{id}/pools/{pool}/idle",
             get(warm_instance_needed)
                 .post(add_warm_instance)
@@ -324,6 +334,30 @@ fn router(app: App) -> Router {
         .route("/internal/tasks/{id}/complete", post(complete_task))
         .layer(DefaultBodyLimit::disable())
         .with_state(app)
+}
+
+/// Frees the tasks of nodes that went silent and ends tasks long past their timeout.
+async fn expire_tasks(app: &App) -> anyhow::Result<()> {
+    let mut cluster = app.cluster.write().await;
+    let (changed, ended) = cluster.expire_tasks(now_ms());
+    if changed.is_empty() && ended.is_empty() {
+        return Ok(());
+    }
+    let mut scheduled = cluster.schedule_queued();
+    for task in changed {
+        if !scheduled.iter().any(|other| other.id == task.id) {
+            scheduled.push(task);
+        }
+    }
+    app.database.save_cluster(&cluster)?;
+    drop(cluster);
+    app.database.save_tasks(&scheduled)?;
+    for task in &ended {
+        app.database.complete_task(task)?;
+    }
+    app.tasks.notify_waiters();
+    app.work.notify_waiters();
+    Ok(())
 }
 
 async fn controller_identity(State(app): State<App>) -> Json<Uuid> {
@@ -338,7 +372,7 @@ async fn list_images(State(app): State<App>) -> Json<Vec<ImageView>> {
             .values()
             .map(|image| ImageView {
                 image: image.clone(),
-                ready: cluster.image_ready(image.id),
+                nodes: cluster.image_nodes(image.id),
             })
             .collect(),
     )
@@ -348,7 +382,8 @@ async fn list_images(State(app): State<App>) -> Json<Vec<ImageView>> {
 struct ImageView {
     #[serde(flatten)]
     image: Image,
-    ready: bool,
+    /// Nodes that hold the image; nodes fetch the images their pools use.
+    nodes: usize,
 }
 
 #[derive(Deserialize)]
@@ -724,9 +759,6 @@ async fn run_import(
         drop(cluster);
         fs::remove_file(&path).await.ok();
         return Err("image name already exists".into());
-    }
-    for node in cluster.nodes.values_mut() {
-        node.status = NodeStatus::Syncing;
     }
     cluster.images.insert(id, image.clone());
     save(app, &cluster)
@@ -1171,17 +1203,36 @@ async fn update_image(
 }
 
 // What nodes sync, behind their node credential.
-async fn node_images(
-    State(app): State<App>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Vec<ImageView>>> {
-    authenticated_node(&app, &headers).await?;
-    Ok(list_images(State(app)).await)
+/// The images of the pools this node can run, most needed first.
+async fn node_images(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Vec<Image>>> {
+    let node = authenticated_node(&app, &headers).await?;
+    let cluster = app.cluster.read().await;
+    let mut images = Vec::<Image>::new();
+    for pool in cluster.pools_for_node(node) {
+        if let Some(image) = cluster.images.get(&pool.image)
+            && !images.iter().any(|known| known.id == image.id)
+        {
+            images.push(image.clone());
+        }
+    }
+    Ok(Json(images))
 }
 
-async fn node_disks(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Vec<DiskView>>> {
-    authenticated_node(&app, &headers).await?;
-    Ok(list_disks(State(app)).await)
+/// The disks of the pools this node can run, most needed first.
+async fn node_disks(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Vec<Disk>>> {
+    let node = authenticated_node(&app, &headers).await?;
+    let cluster = app.cluster.read().await;
+    let mut disks = Vec::<Disk>::new();
+    for pool in cluster.pools_for_node(node) {
+        for key in pool.disks.iter().map(|disk| &disk.key) {
+            if let Some(disk) = cluster.disks.get(key)
+                && !disks.iter().any(|known| &known.key == key)
+            {
+                disks.push(disk.clone());
+            }
+        }
+    }
+    Ok(Json(disks))
 }
 
 async fn node_pools(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Vec<PoolView>>> {
@@ -1360,8 +1411,8 @@ fn valid_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
-/// Check the pool against the cluster; `previous` is set when updating.
-fn validate_pool(cluster: &Cluster, pool: &Pool, previous: Option<&Pool>) -> ApiResult<()> {
+/// Check the pool against the cluster.
+fn validate_pool(cluster: &Cluster, pool: &Pool) -> ApiResult<()> {
     if !valid_name(&pool.name) {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -1376,9 +1427,6 @@ fn validate_pool(cluster: &Cluster, pool: &Pool, previous: Option<&Pool>) -> Api
             StatusCode::BAD_REQUEST,
             "image is not Scraperack compatible",
         ));
-    }
-    if previous.is_none_or(|old| old.image != pool.image) && !cluster.image_ready(pool.image) {
-        return Err(error(StatusCode::CONFLICT, "image is still distributing"));
     }
     let mut mounts = HashSet::new();
     for disk in &pool.disks {
@@ -1498,7 +1546,7 @@ async fn create_pool(
     if cluster.pools.contains_key(&pool.name) {
         return Err(error(StatusCode::CONFLICT, "pool already exists"));
     }
-    validate_pool(&cluster, &pool, None)?;
+    validate_pool(&cluster, &pool)?;
     cluster.pools.insert(pool.name.clone(), pool.clone());
     let scheduled = cluster.schedule_queued();
     save(&app, &cluster).await?;
@@ -1555,7 +1603,7 @@ async fn update_pool(
     pool.name = name.clone();
     pool.managed_by = old.managed_by.clone();
     pool.revision = old.revision + u64::from(recycles_vms(&old, &pool));
-    validate_pool(&cluster, &pool, Some(&old))?;
+    validate_pool(&cluster, &pool)?;
     cluster.pools.insert(name, pool.clone());
     let scheduled = cluster.schedule_queued();
     save(&app, &cluster).await?;
@@ -1636,7 +1684,8 @@ fn valid_disk_key(key: &str) -> bool {
 struct DiskView {
     #[serde(flatten)]
     disk: Disk,
-    ready: bool,
+    /// Nodes that hold the disk; nodes fetch the disks their pools use.
+    nodes: usize,
 }
 
 async fn list_disks(State(app): State<App>) -> Json<Vec<DiskView>> {
@@ -1646,7 +1695,7 @@ async fn list_disks(State(app): State<App>) -> Json<Vec<DiskView>> {
             .disks
             .values()
             .map(|disk| DiskView {
-                ready: cluster.disk_ready(&disk.key),
+                nodes: cluster.disk_nodes(&disk.key),
                 disk: disk.clone(),
             })
             .collect(),
@@ -1913,8 +1962,102 @@ async fn local_join(
     }))
 }
 
-async fn list_nodes(State(app): State<App>) -> Json<Vec<Node>> {
-    Json(app.cluster.read().await.nodes.values().cloned().collect())
+#[derive(Serialize)]
+struct NodeView {
+    #[serde(flatten)]
+    node: Node,
+    online: bool,
+    /// Draining and nothing runs on it any more: it can be removed.
+    drained: bool,
+}
+
+fn node_view(cluster: &Cluster, node: &Node) -> NodeView {
+    NodeView {
+        online: node.online(now_ms()),
+        drained: cluster.drained(node),
+        node: node.clone(),
+    }
+}
+
+async fn list_nodes(State(app): State<App>) -> Json<Vec<NodeView>> {
+    let cluster = app.cluster.read().await;
+    Json(
+        cluster
+            .nodes
+            .values()
+            .map(|node| node_view(&cluster, node))
+            .collect(),
+    )
+}
+
+#[derive(Serialize)]
+struct ZoneView {
+    name: String,
+    #[serde(flatten)]
+    zone: Zone,
+    nodes: usize,
+}
+
+fn zone_views(cluster: &Cluster) -> Vec<ZoneView> {
+    let mut names = cluster
+        .nodes
+        .values()
+        .map(|node| node.zone.clone())
+        .chain(cluster.zones.keys().cloned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| ZoneView {
+            zone: cluster.zones.get(&name).cloned().unwrap_or_default(),
+            nodes: cluster
+                .nodes
+                .values()
+                .filter(|node| node.zone == name)
+                .count(),
+            name,
+        })
+        .collect()
+}
+
+async fn list_zones(State(app): State<App>) -> Json<Vec<ZoneView>> {
+    Json(zone_views(&*app.cluster.read().await))
+}
+
+async fn update_zone(
+    State(app): State<App>,
+    AxumPath(name): AxumPath<String>,
+    Json(zone): Json<Zone>,
+) -> ApiResult<Json<Zone>> {
+    if !valid_name(&name) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "zone names may contain only letters, numbers, dots, dashes, and underscores",
+        ));
+    }
+    let mut cluster = app.cluster.write().await;
+    cluster.zones.insert(name, zone.clone());
+    let scheduled = cluster.schedule_queued();
+    save(&app, &cluster).await?;
+    app.database
+        .save_tasks(&scheduled)
+        .map_err(internal_error)?;
+    app.work.notify_waiters();
+    Ok(Json(zone))
+}
+
+/// Forgets the zone's settings; its nodes keep the zone with the default priority.
+async fn delete_zone(
+    State(app): State<App>,
+    AxumPath(name): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let mut cluster = app.cluster.write().await;
+    if cluster.zones.remove(&name).is_none() {
+        return Err(error(StatusCode::NOT_FOUND, "zone has no settings"));
+    }
+    save(&app, &cluster).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn capacity(State(app): State<App>) -> Json<Value> {
@@ -1922,16 +2065,17 @@ async fn capacity(State(app): State<App>) -> Json<Value> {
     let now = now_ms();
     let mut workers = cluster.nodes.values().collect::<Vec<_>>();
     workers.sort_by_key(|node| (&node.name, node.id));
-    let online = |node: &Node| now.saturating_sub(node.last_seen_ms) < NODE_ONLINE_MS;
+    let online = |node: &Node| node.online(now);
     let ready = workers
         .iter()
         .copied()
-        .filter(|node| online(node) && node.status == NodeStatus::Ready)
+        .filter(|node| online(node) && !node.draining)
         .collect::<Vec<_>>();
     let nodes = workers.iter().map(|node| {
         let online = online(node);
         json!({
-            "name": node.name, "online": online, "status": node.status,
+            "name": node.name, "zone": node.zone, "draining": node.draining,
+            "online": online, "status": node.status,
             "cpu_millis": node.cpu_millis, "used_cpu_millis": node.used_cpu_millis,
             "memory_mib": node.memory_mib, "used_memory_mib": node.used_memory_mib,
             "host_memory": node.host_memory,
@@ -1997,15 +2141,17 @@ async fn capacity(State(app): State<App>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct UpdateNode {
-    vm_start_concurrency: usize,
+    vm_start_concurrency: Option<usize>,
+    /// Stop giving the node tasks and warm microVMs; `false` takes work again.
+    draining: Option<bool>,
 }
 
 async fn update_node(
     State(app): State<App>,
     AxumPath(id): AxumPath<Uuid>,
     Json(request): Json<UpdateNode>,
-) -> ApiResult<Json<Node>> {
-    if request.vm_start_concurrency == 0 {
+) -> ApiResult<Json<NodeView>> {
+    if request.vm_start_concurrency == Some(0) {
         return Err(error(
             StatusCode::BAD_REQUEST,
             "VM start concurrency must be at least 1",
@@ -2016,10 +2162,23 @@ async fn update_node(
         .nodes
         .get_mut(&id)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "node not found"))?;
-    node.vm_start_concurrency = Some(request.vm_start_concurrency);
-    let node = node.clone();
+    if let Some(concurrency) = request.vm_start_concurrency {
+        node.vm_start_concurrency = Some(concurrency);
+    }
+    if let Some(draining) = request.draining {
+        if draining != node.draining {
+            tracing::info!(node = %node.name, draining, "node drain changed");
+        }
+        node.draining = draining;
+    }
+    let scheduled = cluster.schedule_queued();
+    let view = node_view(&cluster, &cluster.nodes[&id]);
     save(&app, &cluster).await?;
-    Ok(Json(node))
+    app.database
+        .save_tasks(&scheduled)
+        .map_err(internal_error)?;
+    app.work.notify_waiters();
+    Ok(Json(view))
 }
 
 async fn delete_node(
@@ -2027,11 +2186,20 @@ async fn delete_node(
     AxumPath(id): AxumPath<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut cluster = app.cluster.write().await;
-    if cluster.tasks.values().any(|task| {
+    let now = now_ms();
+    // An online node finishes its work first (drain it); an offline node's tasks are
+    // freed now: assigned tasks queue again, running tasks fail.
+    let online = cluster.nodes.get(&id).is_some_and(|node| node.online(now));
+    let busy = cluster.tasks.values().any(|task| {
         task.node == Some(id) && matches!(task.status, TaskStatus::Assigned | TaskStatus::Running)
-    }) {
-        return Err(error(StatusCode::CONFLICT, "node has active tasks"));
+    });
+    if online && busy {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "node has active tasks; drain it and wait until it is drained",
+        ));
     }
+    let (changed, ended) = cluster.evict_node(id, now);
     if cluster.nodes.remove(&id).is_none() && !cluster.node_credentials.contains_key(&id) {
         return Err(error(StatusCode::NOT_FOUND, "node not found"));
     }
@@ -2050,11 +2218,21 @@ async fn delete_node(
             volume.migration = None;
         }
     }
-    let scheduled = cluster.schedule_queued();
+    let mut scheduled = cluster.schedule_queued();
+    for task in changed {
+        if !scheduled.iter().any(|other| other.id == task.id) {
+            scheduled.push(task);
+        }
+    }
     save(&app, &cluster).await?;
+    drop(cluster);
     app.database
         .save_tasks(&scheduled)
         .map_err(internal_error)?;
+    for task in &ended {
+        app.database.complete_task(task).map_err(internal_error)?;
+    }
+    app.tasks.notify_waiters();
     app.work.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2500,6 +2678,10 @@ async fn stop_task(
 struct RegisterNode {
     id: Option<Uuid>,
     name: String,
+    zone: String,
+    /// Images and disks the node holds and verified.
+    images: HashSet<Uuid>,
+    disks: HashSet<String>,
     cpu_millis: u32,
     memory_mib: u32,
     host_memory: Option<HostMemory>,
@@ -2545,11 +2727,29 @@ async fn register_node(
     if request.id != Some(authenticated) {
         return Err(error(StatusCode::FORBIDDEN, "node identity mismatch"));
     }
+    if !valid_name(&request.zone) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "zone names may contain only letters, numbers, dots, dashes, and underscores",
+        ));
+    }
     let mut cluster = app.cluster.write().await;
     let id = authenticated;
+    let images = request
+        .images
+        .into_iter()
+        .filter(|image| cluster.images.contains_key(image))
+        .collect::<HashSet<_>>();
+    let disks = request
+        .disks
+        .into_iter()
+        .filter(|key| cluster.disks.contains_key(key))
+        .collect::<HashSet<_>>();
     let node = cluster.nodes.entry(id).or_insert_with(|| Node {
         id,
         name: request.name.clone(),
+        zone: DEFAULT_ZONE.into(),
+        draining: false,
         cpu_millis: request.cpu_millis,
         memory_mib: request.memory_mib,
         host_memory: None,
@@ -2567,6 +2767,9 @@ async fn register_node(
         last_seen_ms: now_ms(),
     });
     node.name = request.name;
+    node.zone = request.zone;
+    node.images = images;
+    node.disks = disks;
     node.cpu_millis = request.cpu_millis;
     node.memory_mib = request.memory_mib;
     node.host_memory = request
@@ -2673,33 +2876,6 @@ async fn register_node(
     Ok(Json(Registered { node, stops }))
 }
 
-async fn image_ready(
-    State(app): State<App>,
-    headers: HeaderMap,
-    AxumPath((id, image)): AxumPath<(Uuid, Uuid)>,
-) -> ApiResult<StatusCode> {
-    if authenticated_node(&app, &headers).await? != id {
-        return Err(error(StatusCode::FORBIDDEN, "node identity mismatch"));
-    }
-    let mut cluster = app.cluster.write().await;
-    if !cluster.images.contains_key(&image) {
-        return Err(error(StatusCode::NOT_FOUND, "image not found"));
-    }
-    let node = cluster
-        .nodes
-        .get_mut(&id)
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "node not found"))?;
-    node.images.insert(image);
-    cluster.refresh_node(id);
-    let scheduled = cluster.schedule_queued();
-    save(&app, &cluster).await?;
-    app.database
-        .save_tasks(&scheduled)
-        .map_err(internal_error)?;
-    app.work.notify_waiters();
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// A node reports one VM as soon as it starts running a task, ahead of its heartbeat.
 async fn report_vm(
     State(app): State<App>,
@@ -2718,34 +2894,6 @@ async fn report_vm(
     node.vms.retain(|existing| existing.id != vm.id);
     node.vms.push(vm);
     node.vms.sort_by_key(|vm| vm.id);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn disk_ready(
-    State(app): State<App>,
-    headers: HeaderMap,
-    AxumPath((id, key)): AxumPath<(Uuid, String)>,
-) -> ApiResult<StatusCode> {
-    if authenticated_node(&app, &headers).await? != id {
-        return Err(error(StatusCode::FORBIDDEN, "node identity mismatch"));
-    }
-    let mut cluster = app.cluster.write().await;
-    if !cluster.disks.contains_key(&key) {
-        return Err(error(StatusCode::NOT_FOUND, "disk not found"));
-    }
-    let node = cluster
-        .nodes
-        .get_mut(&id)
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "node not found"))?;
-    if !node.disks.insert(key) {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let scheduled = cluster.schedule_queued();
-    save(&app, &cluster).await?;
-    app.database
-        .save_tasks(&scheduled)
-        .map_err(internal_error)?;
-    app.work.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3639,6 +3787,9 @@ mod tests {
         let report = |tasks: Vec<Uuid>| RegisterNode {
             id: Some(node),
             name: "node".into(),
+            zone: "default".into(),
+            images: HashSet::from([image]),
+            disks: HashSet::new(),
             cpu_millis: 4000,
             memory_mib: 4096,
             host_memory: None,

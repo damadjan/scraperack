@@ -43,12 +43,6 @@ const PORT_START: u16 = 30000;
 const PORT_END: u16 = 49999;
 
 #[derive(Deserialize)]
-struct ImageView {
-    #[serde(flatten)]
-    image: Image,
-}
-
-#[derive(Deserialize)]
 struct RegisteredNode {
     id: Uuid,
     #[serde(default)]
@@ -76,6 +70,19 @@ struct Shared {
     moving: std::sync::Mutex<HashSet<String>>,
     /// Pools whose snapshot this node can't prepare, with the last line of the error.
     pool_errors: std::sync::Mutex<HashMap<String, String>>,
+    /// Images verified on disk, reported with each heartbeat.
+    images: std::sync::Mutex<HashSet<Uuid>>,
+    /// Disks verified on disk, reported with each heartbeat.
+    disks: std::sync::Mutex<HashSet<String>>,
+}
+
+impl Shared {
+    fn artifacts(&self) -> (HashSet<Uuid>, HashSet<String>) {
+        (
+            self.images.lock().expect("images lock poisoned").clone(),
+            self.disks.lock().expect("disks lock poisoned").clone(),
+        )
+    }
 }
 
 /// Marks a volume attached for as long as it lives.
@@ -180,6 +187,9 @@ struct LocalJoin {
 struct Registration<'a> {
     id: Option<Uuid>,
     name: &'a str,
+    zone: &'a str,
+    images: HashSet<Uuid>,
+    disks: HashSet<String>,
     cpu_millis: u32,
     memory_mib: u32,
     host_memory: Option<HostMemory>,
@@ -614,6 +624,7 @@ where
 pub async fn run(
     controller: String,
     name: String,
+    zone: String,
     cpu_millis: u32,
     memory_mib: u32,
     vm_start_concurrency: Option<usize>,
@@ -689,11 +700,23 @@ pub async fn run(
     let local_vm_start_concurrency = vm_start_concurrency
         .unwrap_or_else(|| default_vm_start_concurrency(cpu_millis))
         .max(1);
-    let mut node: RegisteredNode = client
+    let shared = Arc::new(Shared::default());
+    *shared.images.lock().expect("images lock poisoned") = verified_files(&data_dir.join("images"))
+        .await?
+        .into_iter()
+        .filter_map(|name| Uuid::parse_str(&name).ok())
+        .collect();
+    *shared.disks.lock().expect("disks lock poisoned") =
+        verified_files(&data_dir.join("disks")).await?;
+    let (images, disks) = shared.artifacts();
+    let node: RegisteredNode = client
         .post(format!("{controller}/internal/nodes/register"))
         .json(&Registration {
             id: Some(id),
             name: &name,
+            zone: &zone,
+            images,
+            disks,
             cpu_millis,
             memory_mib,
             host_memory: host_memory().await,
@@ -717,7 +740,6 @@ pub async fn run(
         .unwrap_or(local_vm_start_concurrency);
     tracing::info!(vm_start_concurrency, "configured VM start concurrency");
     let vm_starts = Arc::new(VmStartLimiter::new(vm_start_concurrency));
-    let shared = Arc::new(Shared::default());
     let vms = Arc::new(Mutex::new(VmState {
         idle: Vec::new(),
         running: HashMap::new(),
@@ -726,36 +748,12 @@ pub async fn run(
         cpu_millis,
         memory_mib,
     }));
-    sync_images(&client, controller, node.id, &data_dir).await?;
-    sync_disks(&client, controller, node.id, &data_dir).await?;
-    let pools = sync_snapshots(
-        &client,
-        controller,
-        &firecracker,
-        &kernel,
-        &data_dir,
-        &snapshot_lock,
-        &shared.pool_errors,
-    )
-    .await?;
-    maintain_vms(
-        &client,
-        controller,
-        node.id,
-        &firecracker,
-        &kernel,
-        &data_dir,
-        &snapshot_lock,
-        &vm_starts,
-        &network,
-        &vms,
-        &pools,
-    )
-    .await?;
-    let mut heartbeat = Instant::now();
-
-    loop {
-        if heartbeat.elapsed() >= Duration::from_secs(2) {
+    let node_id = node.id;
+    // Four loops run side by side, so a slow download or snapshot never delays the
+    // heartbeat or picking up work.
+    let heartbeat = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
             let reports = vms.lock().await.reports();
             let working = shared
                 .inflight
@@ -769,11 +767,15 @@ pub async fn run(
                 .lock()
                 .expect("pool errors lock poisoned")
                 .clone();
-            node = client
+            let (images, disks) = shared.artifacts();
+            let mut node: RegisteredNode = client
                 .post(format!("{controller}/internal/nodes/register"))
                 .json(&Registration {
-                    id: Some(node.id),
+                    id: Some(node_id),
                     name: &name,
+                    zone: &zone,
+                    images,
+                    disks,
                     cpu_millis,
                     memory_mib,
                     host_memory: host_memory().await,
@@ -807,12 +809,29 @@ pub async fn run(
                     let _ = sender.send(stop.mode);
                 }
             }
-            if let Err(error) = sync_volumes(&client, controller, node.id, &data_dir, &shared).await
+            if let Err(error) = sync_volumes(&client, controller, node_id, &data_dir, &shared).await
             {
                 tracing::warn!(%error, "volume sync failed");
             }
-            sync_images(&client, controller, node.id, &data_dir).await?;
-            sync_disks(&client, controller, node.id, &data_dir).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let artifacts = async {
+        loop {
+            if let Err(error) = sync_images(&client, controller, &data_dir, &shared).await {
+                tracing::warn!(%error, "image sync failed");
+            }
+            if let Err(error) = sync_disks(&client, controller, &data_dir, &shared).await {
+                tracing::warn!(%error, "disk sync failed");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let maintenance = async {
+        loop {
             let pools = sync_snapshots(
                 &client,
                 controller,
@@ -820,13 +839,13 @@ pub async fn run(
                 &kernel,
                 &data_dir,
                 &snapshot_lock,
-                &shared.pool_errors,
+                &shared,
             )
             .await?;
             maintain_vms(
                 &client,
                 controller,
-                node.id,
+                node_id,
                 &firecracker,
                 &kernel,
                 &data_dir,
@@ -837,19 +856,25 @@ pub async fn run(
                 &pools,
             )
             .await?;
-            heartbeat = Instant::now();
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        if let Some(work) = client
-            .get(format!(
-                "{controller}/internal/nodes/{}/work?wait_ms=1000",
-                node.id
-            ))
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Option<Work>>()
-            .await?
-        {
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let work = async {
+        loop {
+            let Some(work) = client
+                .get(format!(
+                    "{controller}/internal/nodes/{node_id}/work?wait_ms=1000"
+                ))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Option<Work>>()
+                .await?
+            else {
+                continue;
+            };
             shared
                 .inflight
                 .lock()
@@ -904,24 +929,45 @@ pub async fn run(
                     .remove(&task.id);
             });
         }
-    }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::try_join!(heartbeat, artifacts, maintenance, work)?;
+    Ok(())
 }
 
-async fn sync_images(client: &Client, controller: &str, node: Uuid, data_dir: &Path) -> Result<()> {
+/// Names of the files in `directory` that have a checksum marker, i.e. were verified.
+async fn verified_files(directory: &Path) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut entries = fs::read_dir(directory).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(stem) = name.strip_suffix(".sha256")
+            && directory.join(stem).exists()
+        {
+            names.insert(stem.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Fetches the images of the pools this node can run, most needed first, and drops
+/// images no pool uses any more.
+async fn sync_images(
+    client: &Client,
+    controller: &str,
+    data_dir: &Path,
+    shared: &Shared,
+) -> Result<()> {
     let images = client
         .get(format!("{controller}/internal/images"))
         .send()
         .await?
         .error_for_status()?
-        .json::<Vec<ImageView>>()
+        .json::<Vec<Image>>()
         .await?;
-    let wanted = images
-        .iter()
-        .map(|view| view.image.id)
-        .collect::<HashSet<_>>();
-
-    for view in images {
-        let image = view.image;
+    let wanted = images.iter().map(|image| image.id).collect::<HashSet<_>>();
+    for image in images {
         let path = data_dir.join("images").join(image.id.to_string());
         let marker = path.with_extension("sha256");
         let verified = fs::read_to_string(&marker).await.unwrap_or_default() == image.sha256;
@@ -937,20 +983,17 @@ async fn sync_images(client: &Client, controller: &str, node: Uuid, data_dir: &P
                     bail!("image {} failed checksum verification", image.name);
                 }
             }
+            if !is_ext4(&path).await? {
+                tracing::warn!(image = %image.name, "golden image is not ext4");
+                continue;
+            }
             fs::write(marker, &image.sha256).await?;
         }
-        if !is_ext4(&path).await? {
-            tracing::warn!(image = %image.name, "golden image is not ext4");
-            continue;
-        }
-        client
-            .post(format!(
-                "{controller}/internal/nodes/{node}/images/{}/ready",
-                image.id
-            ))
-            .send()
-            .await?
-            .error_for_status()?;
+        shared
+            .images
+            .lock()
+            .expect("images lock poisoned")
+            .insert(image.id);
     }
 
     let mut entries = fs::read_dir(data_dir.join("images")).await?;
@@ -961,6 +1004,11 @@ async fn sync_images(client: &Client, controller: &str, node: Uuid, data_dir: &P
         if let Ok(id) = Uuid::parse_str(&name)
             && !wanted.contains(&id)
         {
+            shared
+                .images
+                .lock()
+                .expect("images lock poisoned")
+                .remove(&id);
             fs::remove_file(entry.path()).await?;
             fs::remove_file(entry.path().with_extension("sha256"))
                 .await
@@ -978,7 +1026,14 @@ fn valid_disk_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-async fn sync_disks(client: &Client, controller: &str, node: Uuid, data_dir: &Path) -> Result<()> {
+/// Fetches the disks of the pools this node can run, most needed first, and drops
+/// disks no pool uses any more.
+async fn sync_disks(
+    client: &Client,
+    controller: &str,
+    data_dir: &Path,
+    shared: &Shared,
+) -> Result<()> {
     let disks = client
         .get(format!("{controller}/internal/disks"))
         .send()
@@ -1012,20 +1067,22 @@ async fn sync_disks(client: &Client, controller: &str, node: Uuid, data_dir: &Pa
             }
             fs::write(marker, &disk.sha256).await?;
         }
-        client
-            .post(format!(
-                "{controller}/internal/nodes/{node}/disks/{}/ready",
-                disk.key
-            ))
-            .send()
-            .await?
-            .error_for_status()?;
+        shared
+            .disks
+            .lock()
+            .expect("disks lock poisoned")
+            .insert(disk.key);
     }
     let mut entries = fs::read_dir(data_dir.join("disks")).await?;
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().to_string();
         let key = name.strip_suffix(".sha256").unwrap_or(&name);
         if !wanted.contains(key) {
+            shared
+                .disks
+                .lock()
+                .expect("disks lock poisoned")
+                .remove(key);
             fs::remove_file(entry.path()).await?;
         }
     }
@@ -1501,7 +1558,7 @@ async fn sync_snapshots(
     kernel: &Path,
     data_dir: &Path,
     lock: &Mutex<()>,
-    errors: &std::sync::Mutex<HashMap<String, String>>,
+    shared: &Shared,
 ) -> Result<Vec<Pool>> {
     let pools = client
         .get(format!("{controller}/internal/pools"))
@@ -1511,9 +1568,13 @@ async fn sync_snapshots(
         .json::<Vec<Pool>>()
         .await?;
     let wanted = pools.iter().map(snapshot_key).collect::<HashSet<_>>();
+    let (images, disks) = shared.artifacts();
     let mut ready = Vec::new();
     let mut failed = HashMap::new();
-    for pool in pools {
+    // Pools whose image or disks have not arrived yet wait for the next round.
+    for pool in pools.into_iter().filter(|pool| {
+        images.contains(&pool.image) && pool.disks.iter().all(|disk| disks.contains(&disk.key))
+    }) {
         match ensure_snapshot(firecracker, kernel, data_dir, &pool, lock).await {
             Ok(_) => ready.push(pool),
             Err(error) => {
@@ -1522,7 +1583,10 @@ async fn sync_snapshots(
             }
         }
     }
-    *errors.lock().expect("pool errors lock poisoned") = failed;
+    *shared
+        .pool_errors
+        .lock()
+        .expect("pool errors lock poisoned") = failed;
     let mut entries = fs::read_dir(data_dir.join("snapshots")).await?;
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
