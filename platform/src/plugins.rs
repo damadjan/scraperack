@@ -55,6 +55,9 @@ pub struct Manifest {
     pub run: Vec<String>,
     #[serde(default)]
     pub gui: bool,
+    /// Menu icon for the plugin's page: one monochrome `<svg>` drawn with `currentColor`.
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub guest: Option<String>,
 }
@@ -84,6 +87,13 @@ impl Manifest {
         }
         if self.run.is_empty() {
             return Err("manifest must declare a run command".into());
+        }
+        if let Some(icon) = &self.icon
+            && !(icon.len() <= 4096
+                && icon.starts_with("<svg")
+                && icon.trim_end().ends_with("</svg>"))
+        {
+            return Err("icon must be one <svg> element of at most 4096 bytes".into());
         }
         if let Some(guest) = &self.guest
             && !relative_path(guest)
@@ -1001,6 +1011,7 @@ async fn install(app: &App, staged: &Staged) -> Result<InstallResult> {
         previous_version,
         enabled: true,
         gui: manifest.gui,
+        icon: manifest.icon.clone(),
         guest_disk,
         previous_guest_disk,
         guest_digest,
@@ -1362,6 +1373,17 @@ mod tests {
             bad.version = version.into();
             bad.guest = guest.map(str::to_owned);
             assert!(bad.validate().is_err(), "{name} {version} {guest:?}");
+        }
+        let mut icon = manifest.clone();
+        icon.icon = Some(r#"<svg viewBox="0 0 24 24"><path d="M3 3h18"/></svg>"#.into());
+        assert!(icon.validate().is_ok());
+        for bad_icon in [
+            "<img src=x>",
+            "<svg>",
+            &format!("<svg>{}</svg>", "x".repeat(4096)),
+        ] {
+            icon.icon = Some(bad_icon.into());
+            assert!(icon.validate().is_err(), "{bad_icon}");
         }
     }
 
