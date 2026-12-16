@@ -178,6 +178,8 @@ pub struct PluginRecord {
     #[serde(default)]
     pub gui: bool,
     #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
     pub guest_disk: Option<String>,
     /// Guest disk of `previous_version`, kept so a rollback can use it.
     #[serde(default)]
