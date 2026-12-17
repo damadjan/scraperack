@@ -133,10 +133,10 @@ html, body, #app, .q-layout, .q-page-container { background: var(--base); color:
 .status-syncing, .status-draining { color: #fcd34d; border-color: #854d0e; background: #422006; }
 .status-drained, .status-offline { color: #d4d4d4; border-color: #525252; background: #262626; }
 .status-incompatible { color: #fca5a5; border-color: #991b1b; background: #450a0a; }
-.progress-cell { display: flex; height: 100%; min-height: 38px; flex-direction: column; justify-content: center; gap: 4px; }
-.progress-cell small { overflow: hidden; color: var(--muted); font-size: 11px; line-height: 1.2; white-space: nowrap; text-overflow: ellipsis; }
+.progress-cell { display: flex; height: 100%; flex-direction: column; justify-content: center; gap: 3px; }
+.progress-cell small { overflow: hidden; color: var(--muted); font-size: 11px; line-height: 13px; white-space: nowrap; text-overflow: ellipsis; }
 .progress-cell small.status-error { color: #fca5a5; }
-.progress-bar { position: relative; height: 6px; overflow: hidden; border-radius: 3px; background: #2a2a2a; }
+.progress-bar { position: relative; flex: none; height: 4px; overflow: hidden; border-radius: 3px; background: #2a2a2a; }
 .progress-bar span { display: block; height: 100%; border-radius: 3px; background: var(--accent); transition: width .6s ease; }
 .progress-bar.indeterminate span { width: 30%; animation: progress-slide 1.3s ease-in-out infinite; }
 @keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
