@@ -72,16 +72,28 @@ The scheduler packs work into as few nodes as possible. Among the nodes that can
 pool it picks, in order:
 
 1. a node where the VM fits in free memory (or that has an idle VM of the pool),
-2. in the zone with the lowest priority,
+2. in the provider with the lowest priority,
 3. with an idle VM of the pool,
 4. with the least free memory, so the other nodes empty out.
 
-When no node has room, the least overcommitted node in the lowest-priority zone takes the
-task. Warm VMs are kept in the lowest-priority zone that can run the pool.
+When no node has room, the least overcommitted node in the lowest-priority provider takes the
+task. Warm VMs are kept in the lowest-priority provider that can run the pool.
 
-**Zones.** Every node is in one zone, set when it starts (`--zone`, `SCRAPERACK_NODE_ZONE`,
-default `default`). `PUT /v1/zones/{name} {"priority": 10}` makes a zone overflow capacity:
-its nodes get work only when the zones with lower priority are full.
+**Providers.** Every node is in one provider, set when it starts (`--provider`, `SCRAPERACK_NODE_PROVIDER`,
+default `on-prem`). `PUT /v1/providers/{name} {"priority": 10}` makes a provider overflow capacity:
+its nodes get work only when the providers with lower priority are full.
+
+**Mirrors.** Nodes download images and disks from the controller. A provider far from it, or
+behind a slow uplink, can use a mirror instead: a Scaleway Object Storage bucket (One Zone) that
+holds a copy of every image and disk. The controller creates the bucket, uploads what is
+missing (artifacts the busiest pools need first), deletes what is gone, and checks the bucket
+again every minute and whenever an image or disk is added. `PUT /v1/providers/{name}
+{"priority": 100, "mirror": "scraperack-waw"}` points a provider at a mirror. Its nodes then get
+a six-hour signed link per artifact and download it straight from the bucket; they hold no key
+and verify every file's SHA-256 as usual. An artifact the mirror doesn't hold yet waits there
+until it is uploaded; nodes of that provider never fall back to the controller. Objects are
+named by content (`images/<sha256>`, `disks/<sha256>`). An interrupted upload starts over. The
+secret key is stored encrypted with the controller's secret key and never shown again.
 
 **Draining.** `PATCH /v1/nodes/{id} {"draining": true}` stops new tasks and warm VMs on a
 node; idle VMs stop and running tasks finish. `GET /v1/nodes` shows `drained: true` once

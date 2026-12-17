@@ -32,11 +32,12 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::cluster::{
-    Cluster, DEFAULT_ZONE, Disk, HostMemory, HostUsage, Image, ImageKind, JoinToken, MicroVm, Node,
-    NodeStatus, Pool, StopMode, Task, TaskMetrics, TaskStatus, TaskView, VmStatus, Volume, Work,
-    Zone,
+    ArtifactSource, Cluster, DEFAULT_PROVIDER, Disk, HostMemory, HostUsage, Image, ImageKind,
+    JoinToken, MicroVm, Node, NodeArtifact, NodeStatus, Pool, Provider, StopMode, Task,
+    TaskMetrics, TaskStatus, TaskView, VmStatus, Volume, Work,
 };
 use crate::keys;
+use crate::mirrors::Mirrors;
 use crate::plugins::{self, Plugins};
 use crate::storage::{Database, SecretCipher, StorageSettings, StorageView};
 
@@ -46,7 +47,7 @@ const JOIN_TOKEN_TTL_MS: u64 = 10 * 60 * 1000;
 pub struct App {
     pub cluster: Arc<RwLock<Cluster>>,
     database: Database,
-    secrets: SecretCipher,
+    pub(crate) secrets: SecretCipher,
     controller_id: Uuid,
     pub data_dir: PathBuf,
     tasks: Arc<Notify>,
@@ -54,6 +55,7 @@ pub struct App {
     pub plugins: Arc<Plugins>,
     imports: Arc<Imports>,
     transfers: Arc<Transfers>,
+    pub mirrors: Arc<Mirrors>,
 }
 
 /// Identifies requests that arrive on a plugin's private core socket.
@@ -158,8 +160,10 @@ pub async fn serve(
         work: Arc::new(Notify::new()),
         imports: Arc::default(),
         transfers: Arc::default(),
+        mirrors: Arc::default(),
     };
     app.database.prune(now_ms())?;
+    crate::mirrors::start_all(&app, &*app.cluster.read().await);
     let garbage_collector = app.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -291,10 +295,19 @@ fn router(app: App) -> Router {
             "/v1/nodes/{id}",
             axum::routing::patch(update_node).delete(delete_node),
         )
-        .route("/v1/zones", get(list_zones))
+        .route("/v1/providers", get(list_providers))
         .route(
-            "/v1/zones/{name}",
-            axum::routing::put(update_zone).delete(delete_zone),
+            "/v1/mirrors",
+            get(crate::mirrors::list_mirrors).post(crate::mirrors::create_mirror),
+        )
+        .route(
+            "/v1/mirrors/{name}",
+            axum::routing::patch(crate::mirrors::update_mirror)
+                .delete(crate::mirrors::delete_mirror),
+        )
+        .route(
+            "/v1/providers/{name}",
+            axum::routing::put(update_provider).delete(delete_provider),
         )
         .route(
             "/v1/settings/storage",
@@ -764,6 +777,7 @@ async fn run_import(
     save(app, &cluster)
         .await
         .map_err(|(_, Json(body))| body["error"].as_str().unwrap_or("save failed").to_owned())?;
+    app.mirrors.changed.notify_waiters();
     Ok(image)
 }
 
@@ -1203,32 +1217,59 @@ async fn update_image(
 }
 
 // What nodes sync, behind their node credential.
-/// The images of the pools this node can run, most needed first.
-async fn node_images(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Vec<Image>>> {
+/// The mirror the node's provider downloads from, if any.
+fn node_mirror(cluster: &Cluster, node: Uuid) -> Option<String> {
+    let provider = &cluster.nodes.get(&node)?.provider;
+    cluster.providers.get(provider)?.mirror.clone()
+}
+
+fn source(app: &App, mirror: &Option<String>, key: String) -> ArtifactSource {
+    match mirror {
+        Some(mirror) => app.mirrors.source(mirror, &key),
+        None => ArtifactSource::Controller,
+    }
+}
+
+/// The images of the pools this node can run, most needed first, with where to get them.
+async fn node_images(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<NodeArtifact<Image>>>> {
     let node = authenticated_node(&app, &headers).await?;
     let cluster = app.cluster.read().await;
-    let mut images = Vec::<Image>::new();
+    let mirror = node_mirror(&cluster, node);
+    let mut images = Vec::<NodeArtifact<Image>>::new();
     for pool in cluster.pools_for_node(node) {
         if let Some(image) = cluster.images.get(&pool.image)
-            && !images.iter().any(|known| known.id == image.id)
+            && !images.iter().any(|known| known.artifact.id == image.id)
         {
-            images.push(image.clone());
+            images.push(NodeArtifact {
+                source: source(&app, &mirror, crate::mirrors::image_key(&image.sha256)),
+                artifact: image.clone(),
+            });
         }
     }
     Ok(Json(images))
 }
 
-/// The disks of the pools this node can run, most needed first.
-async fn node_disks(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Vec<Disk>>> {
+/// The disks of the pools this node can run, most needed first, with where to get them.
+async fn node_disks(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<NodeArtifact<Disk>>>> {
     let node = authenticated_node(&app, &headers).await?;
     let cluster = app.cluster.read().await;
-    let mut disks = Vec::<Disk>::new();
+    let mirror = node_mirror(&cluster, node);
+    let mut disks = Vec::<NodeArtifact<Disk>>::new();
     for pool in cluster.pools_for_node(node) {
         for key in pool.disks.iter().map(|disk| &disk.key) {
             if let Some(disk) = cluster.disks.get(key)
-                && !disks.iter().any(|known| &known.key == key)
+                && !disks.iter().any(|known| &known.artifact.key == key)
             {
-                disks.push(disk.clone());
+                disks.push(NodeArtifact {
+                    source: source(&app, &mirror, crate::mirrors::disk_key(&disk.sha256)),
+                    artifact: disk.clone(),
+                });
             }
         }
     }
@@ -1730,6 +1771,7 @@ pub async fn store_disk_file(app: &App, file: &Path, owner: Option<&str>) -> Api
     };
     cluster.disks.insert(disk.key.clone(), disk.clone());
     save(app, &cluster).await?;
+    app.mirrors.changed.notify_waiters();
     Ok(disk)
 }
 
@@ -1991,70 +2033,75 @@ async fn list_nodes(State(app): State<App>) -> Json<Vec<NodeView>> {
 }
 
 #[derive(Serialize)]
-struct ZoneView {
+struct ProviderView {
     name: String,
     #[serde(flatten)]
-    zone: Zone,
+    provider: Provider,
     nodes: usize,
 }
 
-fn zone_views(cluster: &Cluster) -> Vec<ZoneView> {
+fn provider_views(cluster: &Cluster) -> Vec<ProviderView> {
     let mut names = cluster
         .nodes
         .values()
-        .map(|node| node.zone.clone())
-        .chain(cluster.zones.keys().cloned())
+        .map(|node| node.provider.clone())
+        .chain(cluster.providers.keys().cloned())
         .collect::<Vec<_>>();
     names.sort();
     names.dedup();
     names
         .into_iter()
-        .map(|name| ZoneView {
-            zone: cluster.zones.get(&name).cloned().unwrap_or_default(),
+        .map(|name| ProviderView {
+            provider: cluster.providers.get(&name).cloned().unwrap_or_default(),
             nodes: cluster
                 .nodes
                 .values()
-                .filter(|node| node.zone == name)
+                .filter(|node| node.provider == name)
                 .count(),
             name,
         })
         .collect()
 }
 
-async fn list_zones(State(app): State<App>) -> Json<Vec<ZoneView>> {
-    Json(zone_views(&*app.cluster.read().await))
+async fn list_providers(State(app): State<App>) -> Json<Vec<ProviderView>> {
+    Json(provider_views(&*app.cluster.read().await))
 }
 
-async fn update_zone(
+async fn update_provider(
     State(app): State<App>,
     AxumPath(name): AxumPath<String>,
-    Json(zone): Json<Zone>,
-) -> ApiResult<Json<Zone>> {
+    Json(provider): Json<Provider>,
+) -> ApiResult<Json<Provider>> {
     if !valid_name(&name) {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "zone names may contain only letters, numbers, dots, dashes, and underscores",
+            "provider names may contain only letters, numbers, dots, dashes, and underscores",
         ));
     }
     let mut cluster = app.cluster.write().await;
-    cluster.zones.insert(name, zone.clone());
+    if let Some(mirror) = &provider.mirror
+        && !cluster.mirrors.contains_key(mirror)
+    {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "mirror not found"));
+    }
+    cluster.providers.insert(name, provider.clone());
     let scheduled = cluster.schedule_queued();
     save(&app, &cluster).await?;
     app.database
         .save_tasks(&scheduled)
         .map_err(internal_error)?;
     app.work.notify_waiters();
-    Ok(Json(zone))
+    Ok(Json(provider))
 }
 
-/// Forgets the zone's settings; its nodes keep the zone with the default priority.
-async fn delete_zone(
+/// Forgets the provider's settings; its nodes keep the provider with the default priority.
+async fn delete_provider(
     State(app): State<App>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<StatusCode> {
     let mut cluster = app.cluster.write().await;
-    if cluster.zones.remove(&name).is_none() {
-        return Err(error(StatusCode::NOT_FOUND, "zone has no settings"));
+    if cluster.providers.remove(&name).is_none() {
+        return Err(error(StatusCode::NOT_FOUND, "provider has no settings"));
     }
     save(&app, &cluster).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -2074,7 +2121,7 @@ async fn capacity(State(app): State<App>) -> Json<Value> {
     let nodes = workers.iter().map(|node| {
         let online = online(node);
         json!({
-            "name": node.name, "zone": node.zone, "draining": node.draining,
+            "name": node.name, "provider": node.provider, "draining": node.draining,
             "online": online, "status": node.status,
             "cpu_millis": node.cpu_millis, "used_cpu_millis": node.used_cpu_millis,
             "memory_mib": node.memory_mib, "used_memory_mib": node.used_memory_mib,
@@ -2678,7 +2725,7 @@ async fn stop_task(
 struct RegisterNode {
     id: Option<Uuid>,
     name: String,
-    zone: String,
+    provider: String,
     /// Images and disks the node holds and verified.
     images: HashSet<Uuid>,
     disks: HashSet<String>,
@@ -2727,10 +2774,10 @@ async fn register_node(
     if request.id != Some(authenticated) {
         return Err(error(StatusCode::FORBIDDEN, "node identity mismatch"));
     }
-    if !valid_name(&request.zone) {
+    if !valid_name(&request.provider) {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "zone names may contain only letters, numbers, dots, dashes, and underscores",
+            "provider names may contain only letters, numbers, dots, dashes, and underscores",
         ));
     }
     let mut cluster = app.cluster.write().await;
@@ -2748,7 +2795,7 @@ async fn register_node(
     let node = cluster.nodes.entry(id).or_insert_with(|| Node {
         id,
         name: request.name.clone(),
-        zone: DEFAULT_ZONE.into(),
+        provider: DEFAULT_PROVIDER.into(),
         draining: false,
         cpu_millis: request.cpu_millis,
         memory_mib: request.memory_mib,
@@ -2767,7 +2814,7 @@ async fn register_node(
         last_seen_ms: now_ms(),
     });
     node.name = request.name;
-    node.zone = request.zone;
+    node.provider = request.provider;
     node.images = images;
     node.disks = disks;
     node.cpu_millis = request.cpu_millis;
@@ -3412,6 +3459,7 @@ mod tests {
             work: Arc::new(Notify::new()),
             imports: Arc::default(),
             transfers: Arc::default(),
+            mirrors: Arc::default(),
         }
     }
 
@@ -3427,6 +3475,67 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn providers_use_existing_mirrors_and_nodes_wait_for_them() {
+        let app = app().await;
+        let set = |mirror: Option<&str>| {
+            update_provider(
+                State(app.clone()),
+                AxumPath("scaleway".to_owned()),
+                Json(Provider {
+                    priority: 100,
+                    mirror: mirror.map(str::to_owned),
+                }),
+            )
+        };
+        assert_eq!(
+            set(Some("missing")).await.unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let node = Uuid::new_v4();
+        {
+            let mut cluster = app.cluster.write().await;
+            cluster.mirrors.insert(
+                "scraperack-waw".into(),
+                crate::cluster::Mirror {
+                    id: Uuid::new_v4(),
+                    kind: crate::cluster::MirrorKind::Scaleway,
+                    region: "pl-waw".into(),
+                    access_key: "SCWEXAMPLE".into(),
+                    secret_key: String::new(),
+                    created_at_ms: 0,
+                },
+            );
+            let mut cloud = crate::cluster::test_node(node);
+            cloud.provider = "scaleway".into();
+            cluster.nodes.insert(node, cloud);
+        }
+        assert_eq!(
+            source(
+                &app,
+                &node_mirror(&*app.cluster.read().await, node),
+                "images/a".into()
+            ),
+            ArtifactSource::Controller
+        );
+        let _ = set(Some("scraperack-waw")).await.unwrap();
+        let mirror = node_mirror(&*app.cluster.read().await, node);
+        assert_eq!(mirror.as_deref(), Some("scraperack-waw"));
+        assert_eq!(
+            source(&app, &mirror, "images/a".into()),
+            ArtifactSource::Waiting {
+                mirror: "scraperack-waw".into()
+            }
+        );
+        assert_eq!(
+            crate::mirrors::delete_mirror(State(app.clone()), AxumPath("scraperack-waw".into()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]
@@ -3787,7 +3896,7 @@ mod tests {
         let report = |tasks: Vec<Uuid>| RegisterNode {
             id: Some(node),
             name: "node".into(),
-            zone: "default".into(),
+            provider: "on-prem".into(),
             images: HashSet::from([image]),
             disks: HashSet::new(),
             cpu_millis: 4000,

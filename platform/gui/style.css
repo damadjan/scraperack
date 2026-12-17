@@ -126,6 +126,9 @@ html, body, #app, .q-layout, .q-page-container { background: var(--base); color:
   .detail-dialog { padding: 10px; }
 }
 .status-importing { color: #f0abfc; border-color: #86198f; background: #3b0a45; }
+.status-uploading { color: #f0abfc; border-color: #86198f; background: #3b0a45; }
+.status-in_sync { color: #6ee7b7; border-color: #166534; background: #052e1b; }
+.status-pill.status-error { color: #fca5a5; border-color: #991b1b; background: #450a0a; }
 .status-ready { border-color: #166534; background: #052e1b; }
 .status-syncing, .status-draining { color: #fcd34d; border-color: #854d0e; background: #422006; }
 .status-drained, .status-offline { color: #d4d4d4; border-color: #525252; background: #262626; }

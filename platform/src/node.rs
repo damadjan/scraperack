@@ -28,8 +28,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::cluster::{
-    Disk, HostMemory, HostUsage, Image, MicroVm, Pool, PortProtocol, PublishedPort, StopMode,
-    TaskMetricPoint, TaskMetrics, VmStatus, Volume, Work,
+    ArtifactSource, Disk, HostMemory, HostUsage, Image, MicroVm, NodeArtifact, Pool, PortProtocol,
+    PublishedPort, StopMode, TaskMetricPoint, TaskMetrics, VmStatus, Volume, Work,
 };
 use crate::uffd;
 
@@ -187,7 +187,7 @@ struct LocalJoin {
 struct Registration<'a> {
     id: Option<Uuid>,
     name: &'a str,
-    zone: &'a str,
+    provider: &'a str,
     images: HashSet<Uuid>,
     disks: HashSet<String>,
     cpu_millis: u32,
@@ -624,7 +624,7 @@ where
 pub async fn run(
     controller: String,
     name: String,
-    zone: String,
+    provider: String,
     cpu_millis: u32,
     memory_mib: u32,
     vm_start_concurrency: Option<usize>,
@@ -714,7 +714,7 @@ pub async fn run(
         .json(&Registration {
             id: Some(id),
             name: &name,
-            zone: &zone,
+            provider: &provider,
             images,
             disks,
             cpu_millis,
@@ -773,7 +773,7 @@ pub async fn run(
                 .json(&Registration {
                     id: Some(node_id),
                     name: &name,
-                    zone: &zone,
+                    provider: &provider,
                     images,
                     disks,
                     cpu_millis,
@@ -964,21 +964,26 @@ async fn sync_images(
         .send()
         .await?
         .error_for_status()?
-        .json::<Vec<Image>>()
+        .json::<Vec<NodeArtifact<Image>>>()
         .await?;
-    let wanted = images.iter().map(|image| image.id).collect::<HashSet<_>>();
-    for image in images {
+    let wanted = images
+        .iter()
+        .map(|image| image.artifact.id)
+        .collect::<HashSet<_>>();
+    for NodeArtifact {
+        artifact: image,
+        source,
+    } in images
+    {
         let path = data_dir.join("images").join(image.id.to_string());
         let marker = path.with_extension("sha256");
         let verified = fs::read_to_string(&marker).await.unwrap_or_default() == image.sha256;
         if !path.exists() || !verified {
             if !path.exists() || hash(&path).await? != image.sha256 {
-                download(
-                    client,
-                    &format!("{controller}/internal/images/{}/artifact", image.id),
-                    &path,
-                )
-                .await?;
+                let url = format!("{controller}/internal/images/{}/artifact", image.id);
+                if !fetch(client, &source, &url, &path).await? {
+                    continue;
+                }
                 if hash(&path).await? != image.sha256 {
                     bail!("image {} failed checksum verification", image.name);
                 }
@@ -1039,13 +1044,17 @@ async fn sync_disks(
         .send()
         .await?
         .error_for_status()?
-        .json::<Vec<Disk>>()
+        .json::<Vec<NodeArtifact<Disk>>>()
         .await?;
     let wanted = disks
         .iter()
-        .map(|disk| disk.key.clone())
+        .map(|disk| disk.artifact.key.clone())
         .collect::<HashSet<_>>();
-    for disk in disks {
+    for NodeArtifact {
+        artifact: disk,
+        source,
+    } in disks
+    {
         if !valid_disk_key(&disk.key) {
             tracing::warn!(key = %disk.key, "ignoring disk with an invalid key");
             continue;
@@ -1055,12 +1064,10 @@ async fn sync_disks(
         let verified = fs::read_to_string(&marker).await.unwrap_or_default() == disk.sha256;
         if !path.exists() || !verified {
             if !path.exists() || hash(&path).await? != disk.sha256 {
-                download(
-                    client,
-                    &format!("{controller}/internal/disks/{}", disk.key),
-                    &path,
-                )
-                .await?;
+                let url = format!("{controller}/internal/disks/{}", disk.key);
+                if !fetch(client, &source, &url, &path).await? {
+                    continue;
+                }
                 if hash(&path).await? != disk.sha256 {
                     bail!("disk {} failed checksum verification", disk.key);
                 }
@@ -3105,6 +3112,38 @@ async fn current_cgroup() -> Result<PathBuf> {
         .find_map(|line| line.strip_prefix("0::"))
         .context("cgroup v2 is required")?;
     Ok(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+}
+
+/// Downloads an artifact from where the controller says; false while its mirror
+/// doesn't hold it yet.
+async fn fetch(
+    client: &Client,
+    source: &ArtifactSource,
+    controller_url: &str,
+    path: &Path,
+) -> Result<bool> {
+    match source {
+        ArtifactSource::Controller => download(client, controller_url, path).await?,
+        // A plain client: the node credential must not go to the mirror.
+        ArtifactSource::Mirror { url } => download(&mirror_client(), url, path).await?,
+        ArtifactSource::Waiting { mirror } => {
+            tracing::debug!(mirror, path = %path.display(), "waiting for the mirror");
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn mirror_client() -> Client {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .build()
+                .expect("HTTP client")
+        })
+        .clone()
 }
 
 async fn download(client: &Client, url: &str, path: &Path) -> Result<()> {

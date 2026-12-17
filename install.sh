@@ -3,14 +3,14 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--role all|control-plane|worker] [--zone NAME] [--yes]
+Usage: install.sh [--role all|control-plane|worker] [--provider NAME] [--yes]
 
 Roles:
   all            Controller, GUI, and worker (default)
   control-plane  Controller and GUI only
   worker         Worker only; join it from the controller after installation
 
---zone sets the worker's zone (default: "default", or the configured zone on updates).
+--provider sets the worker's provider (default: "on-prem", or the configured provider on updates).
 EOF
 }
 
@@ -20,7 +20,7 @@ die() {
 }
 
 role_arg=${SCRAPERACK_ROLE:-}
-zone_arg=${SCRAPERACK_NODE_ZONE:-}
+provider_arg=${SCRAPERACK_NODE_PROVIDER:-}
 yes=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -33,13 +33,13 @@ while [ "$#" -gt 0 ]; do
             role_arg=${1#--role=}
             shift
             ;;
-        --zone)
-            [ "$#" -gt 1 ] || die "--zone requires a value"
-            zone_arg=$2
+        --provider)
+            [ "$#" -gt 1 ] || die "--provider requires a value"
+            provider_arg=$2
             shift 2
             ;;
-        --zone=*)
-            zone_arg=${1#--zone=}
+        --provider=*)
+            provider_arg=${1#--provider=}
             shift
             ;;
         -y|--yes)
@@ -293,7 +293,7 @@ if [ -n "$has_worker" ]; then
 SCRAPERACK_CONTROLLER=http://127.0.0.1:7070
 SCRAPERACK_NODE_CREDENTIAL=
 SCRAPERACK_NODE_NAME=${SCRAPERACK_NODE_NAME:-$(hostname)}
-SCRAPERACK_NODE_ZONE=${zone_arg:-default}
+SCRAPERACK_NODE_PROVIDER=${provider_arg:-on-prem}
 SCRAPERACK_NODE_CPU_MILLIS=$cpu_millis
 SCRAPERACK_NODE_MEMORY_MIB=$memory_mib
 SCRAPERACK_NODE_VM_START_CONCURRENCY=$vm_start_concurrency
@@ -305,12 +305,12 @@ EOF
         printf 'SCRAPERACK_NODE_CREDENTIAL=\n' >> /etc/scraperack/node.env
     grep -q '^SCRAPERACK_NODE_VM_START_CONCURRENCY=' /etc/scraperack/node.env || \
         printf 'SCRAPERACK_NODE_VM_START_CONCURRENCY=%s\n' "$vm_start_concurrency" >> /etc/scraperack/node.env
-    if [ -n "$zone_arg" ]; then
-        sed -i '/^SCRAPERACK_NODE_ZONE=/d' /etc/scraperack/node.env
-        printf 'SCRAPERACK_NODE_ZONE=%s\n' "$zone_arg" >> /etc/scraperack/node.env
+    if [ -n "$provider_arg" ]; then
+        sed -i '/^SCRAPERACK_NODE_PROVIDER=/d' /etc/scraperack/node.env
+        printf 'SCRAPERACK_NODE_PROVIDER=%s\n' "$provider_arg" >> /etc/scraperack/node.env
     fi
-    grep -q '^SCRAPERACK_NODE_ZONE=' /etc/scraperack/node.env || \
-        printf 'SCRAPERACK_NODE_ZONE=default\n' >> /etc/scraperack/node.env
+    grep -q '^SCRAPERACK_NODE_PROVIDER=' /etc/scraperack/node.env || \
+        printf 'SCRAPERACK_NODE_PROVIDER=on-prem\n' >> /etc/scraperack/node.env
 fi
 chmod 0600 /etc/scraperack/*.env
 printf '%s' "$role" > /etc/scraperack/role
