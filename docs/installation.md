@@ -61,7 +61,7 @@ Updates preserve the role in `/etc/scraperack/role`. Existing installations whos
 
 2. In the GUI open **Settings → Join nodes**, check the controller URL, optionally name the
    worker, and generate the command. It is single-use and valid for ten minutes.
-3. Run the command on the worker. Add `--zone <name>` to put it in a zone.
+3. Run the command on the worker. Add `--provider <name>` to put it in a provider.
 
 Until it is joined, a fresh worker installation leaves the worker and DNS services
 disabled. Joining stores a persistent per-worker credential and starts them. Re-running
@@ -85,16 +85,16 @@ The installer writes these files (mode 0600). Edit them and restart the matching
 |---|---|---|
 | `SCRAPERACK_CONTROLLER` | `http://127.0.0.1:7070` | Controller URL |
 | `SCRAPERACK_NODE_NAME` | hostname | Name shown in the GUI |
-| `SCRAPERACK_NODE_ZONE` | `default` | Zone of the node (see [Scheduling](architecture.md#scheduling-and-capacity)) |
+| `SCRAPERACK_NODE_PROVIDER` | `on-prem` | Provider of the node (see [Scheduling](architecture.md#scheduling-and-capacity)) |
 | `SCRAPERACK_NODE_CPU_MILLIS` | all cores × 1000 | CPU offered to microVMs |
 | `SCRAPERACK_NODE_MEMORY_MIB` | total − 2048 | Memory offered to microVMs |
 | `SCRAPERACK_NODE_VM_START_CONCURRENCY` | cores ÷ 2, at least 1 | MicroVMs started at once |
 | `SCRAPERACK_NODE_CREDENTIAL` | set by joining | Node credential |
 
-Installer options: `--role all|control-plane|worker`, `--zone NAME`, `--yes`, and `--help`.
-The `SCRAPERACK_ROLE` and `SCRAPERACK_NODE_ZONE` environment variables are equivalent to
-`--role` and `--zone`. `scraperack join` also takes `--zone`; without it the worker keeps
-its configured zone.
+Installer options: `--role all|control-plane|worker`, `--provider NAME`, `--yes`, and `--help`.
+The `SCRAPERACK_ROLE` and `SCRAPERACK_NODE_PROVIDER` environment variables are equivalent to
+`--role` and `--provider`. `scraperack join` also takes `--provider`; without it the worker keeps
+its configured provider.
 
 Installer-time overrides: `SCRAPERACK_NODE_CPU_MILLIS`, `SCRAPERACK_NODE_MEMORY_MIB`,
 `SCRAPERACK_NODE_VM_START_CONCURRENCY`, `SCRAPERACK_NODE_NAME`, `SCRAPERACK_LISTEN`,

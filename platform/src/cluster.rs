@@ -152,8 +152,8 @@ pub const NODE_LOST_MS: u64 = 60_000;
 /// The controller ends a running task this long after its pool's timeout, in case its
 /// node never reports the timeout itself.
 pub const TASK_TIMEOUT_GRACE_MS: u64 = 60_000;
-/// Zone of nodes that start without one.
-pub const DEFAULT_ZONE: &str = "default";
+/// Provider of nodes that start without one.
+pub const DEFAULT_PROVIDER: &str = "on-prem";
 /// A migration that takes longer than this is abandoned.
 pub const MIGRATION_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// After a failed migration, tasks start on the volume's node for this long.
@@ -279,16 +279,60 @@ pub struct HostUsage {
     pub disk_available_bytes: Option<u64>,
 }
 
-fn default_zone() -> String {
-    DEFAULT_ZONE.into()
+fn default_provider() -> String {
+    DEFAULT_PROVIDER.into()
 }
 
-/// Settings shared by all nodes of a zone.
+/// Settings shared by all nodes of a provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Zone {
-    /// Zones with a lower priority get tasks and warm microVMs first.
+pub struct Provider {
+    /// Providers with a lower priority get tasks and warm microVMs first.
     #[serde(default)]
     pub priority: i32,
+    /// Mirror the provider's nodes download images and disks from, instead of the controller.
+    #[serde(default)]
+    pub mirror: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorKind {
+    /// A bucket of Scaleway Object Storage (One Zone).
+    Scaleway,
+}
+
+/// A copy of every image and disk, kept in sync, that nodes download from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mirror {
+    pub id: Uuid,
+    pub kind: MirrorKind,
+    /// Where the bucket is, such as `pl-waw`.
+    pub region: String,
+    pub access_key: String,
+    /// The secret key, encrypted with the controller's secret key; never shown.
+    pub secret_key: String,
+    pub created_at_ms: u64,
+}
+
+/// Where a node downloads an artifact from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "from")]
+pub enum ArtifactSource {
+    #[default]
+    Controller,
+    /// A short-lived link into the provider's mirror.
+    Mirror { url: String },
+    /// The provider's mirror doesn't hold it yet; the node waits.
+    Waiting { mirror: String },
+}
+
+/// An image or disk a node should hold, with where to get it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeArtifact<T> {
+    #[serde(flatten)]
+    pub artifact: T,
+    #[serde(default)]
+    pub source: ArtifactSource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,8 +340,8 @@ pub struct Node {
     pub id: Uuid,
     pub name: String,
     /// Set by the node when it starts.
-    #[serde(default = "default_zone")]
-    pub zone: String,
+    #[serde(default = "default_provider")]
+    pub provider: String,
     /// A draining node gets no new tasks or warm microVMs; its running tasks finish.
     #[serde(default)]
     pub draining: bool,
@@ -470,9 +514,12 @@ pub struct Cluster {
     pub node_credentials: HashMap<Uuid, String>,
     #[serde(default)]
     pub api_keys: HashMap<Uuid, crate::keys::ApiKey>,
-    /// Zone settings; a zone exists while a node is in it or it has settings.
+    /// Provider settings; a provider exists while a node is in it or it has settings.
     #[serde(default)]
-    pub zones: HashMap<String, Zone>,
+    pub providers: HashMap<String, Provider>,
+    /// Mirrors by name, which is also their bucket's name.
+    #[serde(default)]
+    pub mirrors: HashMap<String, Mirror>,
 }
 
 impl Node {
@@ -518,16 +565,26 @@ impl Cluster {
         self.nodes.values().any(|node| node.can_run(pool, now))
     }
 
-    pub fn zone_priority(&self, zone: &str) -> i32 {
-        self.zones.get(zone).map_or(0, |zone| zone.priority)
+    pub fn provider_priority(&self, provider: &str) -> i32 {
+        self.providers
+            .get(provider)
+            .map_or(0, |provider| provider.priority)
     }
 
-    /// Pools a node can run, most needed first: pools with queued tasks, then running
-    /// tasks, then warm microVMs, then the rest. Nodes fetch their artifacts in this order.
+    /// Pools a node can run, most needed first. Nodes fetch their artifacts in this order.
     pub fn pools_for_node(&self, node: Uuid) -> Vec<&Pool> {
         let Some(node) = self.nodes.get(&node) else {
             return Vec::new();
         };
+        self.pools_by_demand()
+            .into_iter()
+            .filter(|pool| node.fits_size(pool))
+            .collect()
+    }
+
+    /// All pools, most needed first: pools with queued tasks, then running tasks, then
+    /// warm microVMs, then the rest.
+    pub fn pools_by_demand(&self) -> Vec<&Pool> {
         let mut demand = HashMap::<&str, (usize, usize)>::new();
         for task in self.tasks.values() {
             let (queued, active) = demand.entry(task.pool.as_str()).or_default();
@@ -537,11 +594,7 @@ impl Cluster {
                 _ => {}
             }
         }
-        let mut pools = self
-            .pools
-            .values()
-            .filter(|pool| node.fits_size(pool))
-            .collect::<Vec<_>>();
+        let mut pools = self.pools.values().collect::<Vec<_>>();
         pools.sort_by_key(|pool| {
             let (queued, active) = demand.get(pool.name.as_str()).copied().unwrap_or_default();
             (
@@ -624,7 +677,7 @@ impl Cluster {
         }
 
         // Packing: a node where the microVM fits in free memory beats one it would
-        // overcommit; then the lowest zone priority; then a node with an idle microVM of
+        // overcommit; then the lowest provider priority; then a node with an idle microVM of
         // the pool; then the fullest node, so other nodes empty out and can be released.
         // When no node fits, the least overcommitted node takes the task.
         let now = now_ms();
@@ -647,7 +700,7 @@ impl Cluster {
                 (
                     (
                         !fits,
-                        self.zone_priority(&node.zone),
+                        self.provider_priority(&node.provider),
                         !has_idle,
                         load,
                         node.id,
@@ -714,9 +767,9 @@ impl Cluster {
                 || node.used_memory_mib.saturating_add(pool.memory_mib) <= node.memory_mib
         };
         let free = |node: &Node| node.memory_mib.saturating_sub(node.used_memory_mib);
-        // A node where it fits first, then the lowest zone priority, then the roomiest
+        // A node where it fits first, then the lowest provider priority, then the roomiest
         // node (volumes stay for long); ties go to the lower ID so placement is stable.
-        let priority = |node: &Node| std::cmp::Reverse(self.zone_priority(&node.zone));
+        let priority = |node: &Node| std::cmp::Reverse(self.provider_priority(&node.provider));
         let best = |exclude: Option<Uuid>, need_fit: bool| {
             self.nodes
                 .values()
@@ -1093,19 +1146,23 @@ impl Cluster {
                     .unwrap_or(u32::MAX),
             )
         };
-        // Warm microVMs live in the lowest-priority zone that can run the pool.
+        // Warm microVMs live in the lowest-priority provider that can run the pool.
         let now = now_ms();
         let able = self
             .nodes
             .values()
             .filter(|node| node.can_run(pool, now))
             .collect::<Vec<_>>();
-        let Some(priority) = able.iter().map(|node| self.zone_priority(&node.zone)).min() else {
+        let Some(priority) = able
+            .iter()
+            .map(|node| self.provider_priority(&node.provider))
+            .min()
+        else {
             return HashMap::new();
         };
         let mut nodes = able
             .into_iter()
-            .filter(|node| self.zone_priority(&node.zone) == priority)
+            .filter(|node| self.provider_priority(&node.provider) == priority)
             .map(|node| node.id)
             .collect::<Vec<_>>();
         nodes.sort_unstable();
@@ -1162,15 +1219,21 @@ impl Cluster {
     }
 }
 
+/// A ready node in the default provider, for tests.
+#[cfg(test)]
+pub fn test_node(id: Uuid) -> Node {
+    tests::node(id, Uuid::nil())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn node(id: Uuid, image: Uuid) -> Node {
+    pub(super) fn node(id: Uuid, image: Uuid) -> Node {
         Node {
             id,
             name: id.to_string(),
-            zone: DEFAULT_ZONE.into(),
+            provider: DEFAULT_PROVIDER.into(),
             draining: false,
             cpu_millis: 1000,
             memory_mib: 512,
@@ -1274,11 +1337,17 @@ mod tests {
     }
 
     #[test]
-    fn fills_the_lower_zone_priority_first_and_overflows() {
+    fn fills_the_lower_provider_priority_first_and_overflows() {
         let (mut cluster, home, cloud) = packing_cluster();
-        cluster.nodes.get_mut(&home).unwrap().zone = "home".into();
-        cluster.nodes.get_mut(&cloud).unwrap().zone = "cloud".into();
-        cluster.zones.insert("cloud".into(), Zone { priority: 10 });
+        cluster.nodes.get_mut(&home).unwrap().provider = "home".into();
+        cluster.nodes.get_mut(&cloud).unwrap().provider = "cloud".into();
+        cluster.providers.insert(
+            "cloud".into(),
+            Provider {
+                priority: 10,
+                mirror: None,
+            },
+        );
         cluster.nodes.get_mut(&cloud).unwrap().used_memory_mib = 768;
         for _ in 0..4 {
             let task = queued(&mut cluster, "p");
@@ -1323,10 +1392,16 @@ mod tests {
     }
 
     #[test]
-    fn keeps_warm_instances_in_the_lowest_priority_zone() {
+    fn keeps_warm_instances_in_the_lowest_priority_provider() {
         let (mut cluster, home, cloud) = packing_cluster();
-        cluster.nodes.get_mut(&cloud).unwrap().zone = "cloud".into();
-        cluster.zones.insert("cloud".into(), Zone { priority: 10 });
+        cluster.nodes.get_mut(&cloud).unwrap().provider = "cloud".into();
+        cluster.providers.insert(
+            "cloud".into(),
+            Provider {
+                priority: 10,
+                mirror: None,
+            },
+        );
         cluster.pools.get_mut("p").unwrap().warm_instances = 2;
         assert!(!cluster.warm_instance_needed(cloud, "p"));
         assert!(cluster.add_warm_instance(home, "p"));

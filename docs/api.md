@@ -102,13 +102,17 @@ See [Tasks](tasks.md).
 | Method and path | Body / query | Result |
 |---|---|---|
 | `GET /v1/vms` | | Live microVMs with node, IP, published ports, current task |
-| `GET /v1/nodes` | | Nodes with zone, capacity, usage, images, disks, VMs, `online`, `draining`, and `drained` |
+| `GET /v1/nodes` | | Nodes with provider, capacity, usage, images, disks, VMs, `online`, `draining`, and `drained` |
 | `GET /v1/capacity` | | Worker usage, VM pools, and plugin capacity reports for the homepage |
 | `PATCH /v1/nodes/{id}` | `{vm_start_concurrency?, draining?}` | Node |
 | `DELETE /v1/nodes/{id}` | | 204; 409 while an online node runs tasks (drain it first). An offline node's assigned tasks queue again and its running tasks fail |
-| `GET /v1/zones` | | `[{name, priority, nodes}]`: zones of nodes and zones with settings |
-| `PUT /v1/zones/{name}` | `{priority}` | Zone settings; lower priority gets work first |
-| `DELETE /v1/zones/{name}` | | 204; forgets the settings, the zone keeps priority 0 |
+| `GET /v1/providers` | | `[{name, priority, mirror, nodes}]`: providers of nodes and providers with settings |
+| `PUT /v1/providers/{name}` | `{priority, mirror?}` | Provider settings; lower priority gets work first; `mirror` names the mirror its nodes download from (422 if unknown) |
+| `DELETE /v1/providers/{name}` | | 204; forgets the settings, the provider keeps priority 0 |
+| `GET /v1/mirrors` | | `[{name, kind, region, access_key, providers, status}]`; `status` has `state` (`starting`, `uploading`, `in_sync`, `error`), counts, bytes, the current upload and its speed |
+| `POST /v1/mirrors` | `{name, kind: "scaleway", region, access_key, secret_key}` | 201; creates the bucket `name` (One Zone) in `fr-par`, `nl-ams`, or `pl-waw` and starts filling it; 502 with Scaleway's message when that fails |
+| `PATCH /v1/mirrors/{name}` | `{access_key, secret_key}` | Replaces the keys after checking they can list the bucket |
+| `DELETE /v1/mirrors/{name}` | | 204; empties and deletes the bucket. 409 while a provider uses it |
 | `POST /v1/join-tokens` | | `{id, token, expires_at_ms, status}`; single-use, 10 minutes |
 | `GET /v1/join-tokens/{id}` | | Whether the token was used |
 | `GET /v1/settings/storage` | | `{retention_hours, max_storage_bytes, used_storage_bytes}` |

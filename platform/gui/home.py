@@ -221,7 +221,7 @@ def node_html(node):
     state = "Draining" if node["draining"] else node["status"].title()
     level = "" if node["status"] == "ready" and not node["draining"] else "warm"
     return (f'<article class="home-node {level}"><header><h3>{name}</h3>'
-            f'<span>{escape(node["zone"])} · {escape(state)} · {vms}</span></header>'
+            f'<span>{escape(node["provider"])} · {escape(state)} · {vms}</span></header>'
             f'<div class="home-meters">{"".join(meters)}</div></article>')
 
 

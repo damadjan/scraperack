@@ -84,10 +84,10 @@ function statusRenderer(params) {
 }
 function progressRenderer(params) {
   const row = params.data
-  if (row.kind !== 'import') return ''
+  if (row.kind !== 'import' && row.kind !== 'mirror') return ''
   const escape = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))
   const detail = `<small class="${row.status === 'failed' ? 'status-error' : ''}">${escape(row.detail)}</small>`
-  if (row.status !== 'importing') return `<div class="progress-cell">${detail}</div>`
+  if (row.status !== 'importing' && row.status !== 'uploading') return `<div class="progress-cell">${detail}</div>`
   const bar = row.progress == null
     ? '<div class="progress-bar indeterminate"><span></span></div>'
     : `<div class="progress-bar"><span style="width:${(row.progress * 100).toFixed(1)}%"></span></div>`
@@ -229,6 +229,9 @@ NAV_ICONS = {
     "settings": _stroke_icon('<path d="M4 6.5h8.5M16.5 6.5H20M4 12h2.5M10.5 12H20M4 17.5h10M18 17.5h2"/>'
                              '<circle cx="14.5" cy="6.5" r="2"/><circle cx="8.5" cy="12" r="2"/>'
                              '<circle cx="16" cy="17.5" r="2"/>'),
+    "mirrors": _stroke_icon('<ellipse cx="12" cy="5.5" rx="7.5" ry="2.5"/>'
+                            '<path d="M4.5 5.5v13c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5v-13"/>'
+                            '<path d="M4.5 12c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5"/>'),
     "keys": _stroke_icon('<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16.5 6.5l2.5 2.5M14 9l2 2"/>'),
     "plugin": _stroke_icon('<path d="M20.5 7.5 12 3 3.5 7.5v9L12 21l8.5-4.5z"/>'
                            '<path d="M3.5 7.5 12 12l8.5-4.5M12 12v9"/>'),
@@ -253,6 +256,7 @@ def shell(active, plugins=()):
             ]),
             ("Infrastructure", [
                 ("nodes", "/nodes", NAV_ICONS["nodes"], "Nodes"),
+                ("mirrors", "/mirrors", NAV_ICONS["mirrors"], "Mirrors"),
                 ("keys", "/keys", NAV_ICONS["keys"], "API keys"),
                 ("settings", "/settings", NAV_ICONS["settings"], "Settings"),
             ]),
@@ -372,10 +376,10 @@ async def nodes_page():
     with await layout("nodes"):
         with ui.row().classes("toolbar"):
             ui.space()
-            zones_button = ui.button("Zones", icon="public").props("outline no-caps")
+            providers_button = ui.button("Providers", icon="public").props("outline no-caps")
         nodes = table([
             {"headerName": "Name", "field": "name"},
-            {"headerName": "Zone", "field": "zone", "maxWidth": 160},
+            {"headerName": "Provider", "field": "provider", "maxWidth": 160},
             {"headerName": "Status", "field": "status", "maxWidth": 120, ":cellRenderer": "statusRenderer"},
             {"headerName": "CPU allocation", "field": "cpu", "minWidth": 210},
             {"headerName": "RAM allocation", "field": "memory", "minWidth": 230},
@@ -391,7 +395,7 @@ async def nodes_page():
         try:
             data = await request("GET", "/v1/nodes")
             rows = [
-                {"id": node["id"], "name": node["name"], "zone": node["zone"],
+                {"id": node["id"], "name": node["name"], "provider": node["provider"],
                  "status": node_state(node), "draining": node["draining"],
                  "cpu_millis": node["cpu_millis"],
                  "cpu": f'{node["used_cpu_millis"] / 1000:g} / {node["cpu_millis"] / 1000:g} cores · '
@@ -484,49 +488,215 @@ async def nodes_page():
                 ui.button("Save", on_click=save_settings).props("no-caps")
         dialog.open()
 
-    async def open_zones():
+    async def open_providers():
         try:
-            zones = await request("GET", "/v1/zones")
+            providers, mirrors = await asyncio.gather(
+                request("GET", "/v1/providers"), request("GET", "/v1/mirrors"))
         except Exception as error:
             notify_error(error)
             return
+        mirror_options = {"": "Controller (no mirror)",
+                          **{mirror["name"]: f'{mirror["name"]} · {mirror["region"]}'
+                             for mirror in mirrors}}
         with ui.dialog() as dialog, ui.card().classes("detail-dialog"):
             with ui.row().classes("items-center w-full"):
-                ui.label("Zones").classes("section-title")
+                ui.label("Providers").classes("section-title")
                 ui.space()
                 ui.button(icon="close", on_click=dialog.close).props("flat dense")
-            ui.label("Nodes join a zone with --zone. Tasks and warm microVMs go to the zone "
-                     "with the lowest priority first; other zones take the overflow.") \
+            ui.label("Nodes join a provider with --provider. Tasks and warm microVMs go to the provider "
+                     "with the lowest priority first; other providers take the overflow. A provider "
+                     "with a mirror downloads images and disks from it instead of the controller.") \
                 .classes("text-sm muted")
             inputs = {}
-            for zone in zones:
+            for provider in providers:
                 with ui.row().classes("w-full items-center no-wrap"):
-                    ui.label(zone["name"]).classes("grow mono")
-                    ui.label(f'{zone["nodes"]} node{"" if zone["nodes"] == 1 else "s"}') \
+                    ui.label(provider["name"]).classes("grow mono")
+                    ui.label(f'{provider["nodes"]} node{"" if provider["nodes"] == 1 else "s"}') \
                         .classes("text-sm muted")
-                    inputs[zone["name"]] = (zone["priority"], ui.number(
-                        "Priority", value=zone["priority"], step=1, precision=0).classes("w-32"))
+                    priority = ui.number("Priority", value=provider["priority"], step=1,
+                                         precision=0).classes("w-32")
+                    mirror = ui.select(mirror_options, value=provider.get("mirror") or "",
+                                       label="Mirror").classes("w-64")
+                    inputs[provider["name"]] = (provider, priority, mirror)
 
-            async def save_zones():
+            async def save_providers():
                 try:
-                    for name, (current, field) in inputs.items():
-                        if int(field.value or 0) != current:
-                            await request("PUT", f"/v1/zones/{name}",
-                                          json={"priority": int(field.value or 0)})
+                    for name, (current, priority, mirror) in inputs.items():
+                        wanted = {"priority": int(priority.value or 0), "mirror": mirror.value or None}
+                        if wanted != {"priority": current["priority"], "mirror": current.get("mirror")}:
+                            await request("PUT", f"/v1/providers/{name}", json=wanted)
                     dialog.close()
-                    ui.notify("Saved zone priorities", type="positive")
+                    ui.notify("Saved providers", type="positive")
                 except Exception as error:
                     notify_error(error)
 
             with ui.row().classes("w-full"):
                 ui.space()
                 ui.button("Cancel", on_click=dialog.close).props("flat no-caps")
-                ui.button("Save", on_click=save_zones).props("no-caps")
+                ui.button("Save", on_click=save_providers).props("no-caps")
         dialog.open()
 
-    zones_button.on_click(open_zones)
+    providers_button.on_click(open_providers)
     nodes.classes("clickable-grid").on("cellClicked", settings, ["data"])
     on_page_open(refresh, every=1)
+
+SCALEWAY_REGIONS = {"fr-par": "Paris (fr-par)", "nl-ams": "Amsterdam (nl-ams)", "pl-waw": "Warsaw (pl-waw)"}
+
+
+def duration(seconds):
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 90 * 60:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def mirror_row(mirror):
+    status = mirror["status"]
+    state = status["state"]
+    detail = f'{status["uploaded"]} of {status["artifacts"]} · ' \
+             f'{size(status["uploaded_bytes"])} of {size(status["bytes"])}'
+    if status.get("current"):
+        detail = f'{status["current"]} · {detail}'
+        speed = status.get("bytes_per_second")
+        if speed:
+            left = status["bytes"] - status["uploaded_bytes"]
+            detail += f' · {size(speed)}/s · about {duration(left / speed)} left'
+    if status.get("error"):
+        detail = status["error"] if state == "error" else f'{detail} · last error: {status["error"]}'
+    return {
+        "row_id": mirror["name"], "kind": "mirror", "name": mirror["name"],
+        "region": SCALEWAY_REGIONS.get(mirror["region"], mirror["region"]),
+        "status": state, "detail": detail,
+        "progress": status["uploaded_bytes"] / status["bytes"] if status["bytes"] else None,
+        "providers": ", ".join(mirror["providers"]) or "—",
+        "checked": ago(status["checked_at_ms"]) if status.get("checked_at_ms") else "—",
+    }
+
+
+@ui.page("/mirrors")
+async def mirrors_page():
+    with await layout("mirrors"):
+        ui.label("Mirrors hold a copy of every image and disk, kept in sync by the controller. "
+                 "Nodes of a provider that uses a mirror download from it instead of the controller; "
+                 "pick a provider's mirror under Nodes › Providers.").classes("text-sm muted")
+        with ui.row().classes("toolbar items-center"):
+            ui.label("Scaleway Object Storage").classes("section-title")
+            ui.space()
+            add_button = ui.button("Add mirror", icon="add").props("unelevated no-caps")
+        ui.label("A One Zone bucket the controller creates and fills. Downloads to Scaleway machines "
+                 "in the same region are free.").classes("text-sm muted")
+        mirrors = table([
+            {"headerName": "Name", "field": "name"},
+            {"headerName": "Region", "field": "region", "maxWidth": 200},
+            {"headerName": "Status", "field": "status", "maxWidth": 130, ":cellRenderer": "statusRenderer"},
+            {"headerName": "Progress", "field": "progress", "minWidth": 380, ":cellRenderer": "progressRenderer",
+             "sortable": False, "filter": False},
+            {"headerName": "Used by", "field": "providers", "maxWidth": 200},
+            {"headerName": "Checked", "field": "checked", "maxWidth": 150},
+        ], row_key="row_id")
+    mirrors.classes("clickable-grid")
+    live = LiveRows(mirrors, "row_id")
+    dialogs = ui.element("div")
+
+    async def refresh():
+        try:
+            live.show([mirror_row(mirror) for mirror in await request("GET", "/v1/mirrors")])
+        except Exception as error:
+            notify_error(error)
+
+    def open_add():
+        with dialogs, ui.dialog() as dialog, ui.card().classes("detail-dialog"):
+            with ui.row().classes("items-center w-full"):
+                ui.label("Add Scaleway Object Storage mirror").classes("section-title")
+                ui.space()
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
+            ui.label("The name is the bucket's name: 3 to 63 lowercase letters, digits, and dashes, "
+                     "unique across Scaleway. Use an API key whose access key and secret key may "
+                     "manage Object Storage.").classes("text-sm muted")
+            name = ui.input("Name", placeholder="scraperack-waw").classes("w-full")
+            region = ui.select(SCALEWAY_REGIONS, value="pl-waw", label="Region").classes("w-full")
+            with ui.row().classes("w-full no-wrap"):
+                access_key = ui.input("Access key").classes("grow")
+                secret_key = ui.input("Secret key").props("type=password").classes("grow")
+            status = ui.label().classes("text-sm status-error")
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=dialog.close).props("flat no-caps")
+                submit = ui.button("Create", icon="add").props("unelevated no-caps")
+
+            async def create():
+                submit.props("loading")
+                status.text = ""
+                try:
+                    await request("POST", "/v1/mirrors", json={
+                        "name": name.value.strip(), "kind": "scaleway", "region": region.value,
+                        "access_key": access_key.value.strip(), "secret_key": secret_key.value.strip(),
+                    })
+                    dialog.close()
+                    ui.notify(f"Created {name.value.strip()}; uploading starts now", type="positive")
+                    await refresh()
+                except Exception as error:
+                    status.text = str(error)
+                finally:
+                    submit.props(remove="loading")
+
+            submit.on_click(create)
+        dialog.open()
+
+    async def open_mirror(event):
+        selected = event.args.get("data")
+        if not selected:
+            return
+        with dialogs, ui.dialog() as dialog, ui.card().classes("detail-dialog"):
+            with ui.row().classes("items-center w-full"):
+                ui.label(selected["name"]).classes("section-title")
+                ui.space()
+                ui.button(icon="close", on_click=dialog.close).props("flat dense")
+            with ui.element("div").classes("detail-grid"):
+                detail_card("Region", selected["region"])
+                detail_card("Status", selected["status"].replace("_", " "))
+                detail_card("Used by", selected["providers"])
+            ui.label(selected["detail"]).classes("text-sm muted")
+            ui.label("Replace keys").classes("section-title")
+            with ui.row().classes("w-full no-wrap"):
+                access_key = ui.input("Access key").classes("grow")
+                secret_key = ui.input("Secret key").props("type=password").classes("grow")
+            status = ui.label().classes("text-sm status-error")
+
+            async def replace_keys():
+                try:
+                    await request("PATCH", f'/v1/mirrors/{selected["name"]}', json={
+                        "access_key": access_key.value.strip(), "secret_key": secret_key.value.strip()})
+                    dialog.close()
+                    ui.notify("Replaced the keys", type="positive")
+                    await refresh()
+                except Exception as error:
+                    status.text = str(error)
+
+            async def delete():
+                if not await confirm(f'Delete {selected["name"]}?',
+                                     "This empties and deletes the bucket. Providers must stop using "
+                                     "the mirror first.", "Delete"):
+                    return
+                try:
+                    await request("DELETE", f'/v1/mirrors/{selected["name"]}')
+                    dialog.close()
+                    ui.notify(f'Deleted {selected["name"]}', type="positive")
+                    await refresh()
+                except Exception as error:
+                    status.text = str(error)
+
+            with ui.row().classes("w-full items-center"):
+                ui.button("Delete", icon="delete", color="negative", on_click=delete) \
+                    .props("outline no-caps")
+                ui.space()
+                ui.button("Cancel", on_click=dialog.close).props("flat no-caps")
+                ui.button("Replace keys", on_click=replace_keys).props("no-caps")
+        dialog.open()
+
+    add_button.on_click(open_add)
+    mirrors.on("cellClicked", open_mirror, ["data"])
+    on_page_open(refresh, every=2)
 
 
 def node_state(node):
