@@ -13,6 +13,7 @@
 | [Operations](operations.md) | Upgrades, backups, rollback, logs, disk space, troubleshooting |
 | [Development](development.md) | Building and testing from source |
 | [Third-party components](third-party-components.md) | Software the installer fetches from its publishers |
+| [Brand](brand/README.md) | The logo, the brand colors, and `/brand.css` for plugin pages |
 
 Plugins, including the Python plugin and its `scraperack-python` SDK, are documented in
 [scraperack-plugins](https://github.com/damadjan/scraperack-plugins/tree/main/docs).

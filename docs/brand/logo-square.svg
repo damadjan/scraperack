@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- The logo without rounded corners, for places that round or crop it themselves (Google, Apple). -->
+  <rect width="512" height="512" fill="#059669"/>
+  <path d="M374 140 H196 A58 58 0 0 0 196 256 H316 A58 58 0 0 1 316 372 H138" fill="none" stroke="#fff" stroke-width="76" stroke-linecap="round"/>
+  <g fill="#059669"><rect x="92" y="192" width="96" height="12"/><rect x="324" y="308" width="96" height="12"/></g>
+  <g fill="#047857"><circle cx="374" cy="140" r="14"/><circle cx="256" cy="256" r="14"/><circle cx="138" cy="372" r="14"/></g>
+  <g stroke="#047857" stroke-width="12" stroke-linecap="round" opacity="0.3"><path d="M212 140 H330"/><path d="M182 372 H300"/></g>
+</svg>

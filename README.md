@@ -1,3 +1,5 @@
+<img src="docs/brand/logo.svg" alt="" width="72" align="right">
+
 # Scraperack
 
 Self-hosted Firecracker microVMs for dense, short-lived workloads. Scraperack keeps pools of

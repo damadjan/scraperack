@@ -17,7 +17,10 @@ from nicegui import app, ui
 
 from home import home_html, title
 
-ACCENT = "#d946ef"
+# The brand colors (docs/brand). Plugin pages read them from /brand.css.
+BRAND = {"accent": "#059669", "accent-dark": "#047857", "accent-light": "#34d399"}
+BRAND_CSS = ":root { " + " ".join(f"--{name}: {value};" for name, value in BRAND.items()) + " }\n"
+BRAND_DIR = Path(__file__).with_name("brand")
 INFO = "#7dd3fc"  # light blue for info notifications
 CONTROLLER = os.getenv("SCRAPERACK_URL", "http://127.0.0.1:7070").rstrip("/")
 PUBLIC_CONTROLLER = os.getenv("SCRAPERACK_PUBLIC_URL", "")
@@ -51,6 +54,15 @@ async def timezone_setting():
                     media_type=response.headers.get("content-type"))
 
 
+@app.get("/brand.css", include_in_schema=False)
+def brand_css():
+    """Plugin pages link this for the brand colors (same origin, no API key)."""
+    return Response(BRAND_CSS, media_type="text/css", headers={"Cache-Control": "max-age=300"})
+
+
+app.add_static_files("/brand", BRAND_DIR)
+
+
 @app.api_route("/plugins/{name}/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                include_in_schema=False)
 async def plugin_proxy(name: str, path: str, request: Request):
@@ -63,7 +75,8 @@ async def plugin_proxy(name: str, path: str, request: Request):
     return Response(response.content, status_code=response.status_code,
                     headers={key: value for key, value in response.headers.items()
                              if key.lower() not in HOP_HEADERS})
-ui.add_css(Path(__file__).with_name("style.css").read_text(), shared=True)
+ui.add_css(BRAND_CSS + Path(__file__).with_name("style.css").read_text(), shared=True)
+ui.add_head_html('<link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">', shared=True)
 ui.add_head_html('''<script>
 function copyText(text) {
   if (window.isSecureContext && navigator.clipboard) return navigator.clipboard.writeText(text)
@@ -238,10 +251,12 @@ NAV_ICONS = {
 }
 def shell(active, plugins=()):
     """Page layout; ``plugins`` lists installed plugins for their sidebar entries."""
-    ui.colors(primary=ACCENT, info=INFO)
-    ui.add_head_html(f"<style>:root {{ --accent: {ACCENT}; }}</style>")
+    ui.colors(primary=BRAND["accent"], info=INFO)
     drawer = ui.left_drawer(value=True).props("width=220 breakpoint=800 bordered").classes("app-drawer")
     with drawer:
+        with ui.link(target="/").classes("nav-brand"):
+            ui.image("/brand/logo.svg").classes("nav-logo")
+            ui.label("Scraperack")
         plugin_links = [(f'plugin-{plugin["name"]}', f'/plugin/{quote(plugin["name"], safe="")}',
                          plugin.get("icon") or NAV_ICONS["plugin"],
                          title(plugin["name"]))
@@ -1721,5 +1736,5 @@ async def settings_cards():
 
 
 if __name__ in {"__main__", "__mp_main__"}:
-    ui.run(host="0.0.0.0", port=int(os.getenv("SCRAPERACK_GUI_PORT", "8080")), title="Scraperack", favicon="⚡",
-           storage_secret="cibaejmi", dark=True, reload=True, show=False)
+    ui.run(host="0.0.0.0", port=int(os.getenv("SCRAPERACK_GUI_PORT", "8080")), title="Scraperack",
+           favicon=BRAND_DIR / "logo.svg", storage_secret="cibaejmi", dark=True, reload=True, show=False)
