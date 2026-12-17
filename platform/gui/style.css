@@ -223,5 +223,5 @@ html, body, #app, .q-layout, .q-page-container { background: var(--base); color:
 .status-active { color: #6ee7b7; border-color: #166534; background: #052e1b; }
 .status-disabled { color: #d4d4d4; border-color: #525252; background: #262626; }
 .status-expired { color: #fca5a5; border-color: #991b1b; background: #450a0a; }
-.key-steps { margin: 0; padding-left: 18px; line-height: 1.7; }
+.key-steps { margin: 0; padding-left: 20px; line-height: 1.7; list-style: decimal; }
 .key-steps a { color: var(--accent); }
