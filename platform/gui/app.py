@@ -577,15 +577,14 @@ def mirror_row(mirror):
 @ui.page("/mirrors")
 async def mirrors_page():
     with await layout("mirrors"):
-        ui.label("Mirrors hold a copy of every image and disk, kept in sync by the controller. "
-                 "Nodes of a provider that uses a mirror download from it instead of the controller; "
-                 "pick a provider's mirror under Nodes › Providers.").classes("text-sm muted")
-        with ui.row().classes("toolbar items-center"):
-            ui.label("Scaleway Object Storage").classes("section-title")
+        with ui.row().classes("toolbar items-center no-wrap"):
+            with ui.column().classes("gap-0"):
+                ui.label("Scaleway Object Storage").classes("section-title")
+                ui.label("A bucket with every image and disk, kept in sync. Providers that use it "
+                         "(Nodes › Providers) download from it instead of the controller.") \
+                    .classes("text-sm muted")
             ui.space()
             add_button = ui.button("Add mirror", icon="add").props("unelevated no-caps")
-        ui.label("A One Zone bucket the controller creates and fills. Downloads to Scaleway machines "
-                 "in the same region are free.").classes("text-sm muted")
         mirrors = table([
             {"headerName": "Name", "field": "name"},
             {"headerName": "Region", "field": "region", "maxWidth": 200},
@@ -611,9 +610,19 @@ async def mirrors_page():
                 ui.label("Add Scaleway Object Storage mirror").classes("section-title")
                 ui.space()
                 ui.button(icon="close", on_click=dialog.close).props("flat dense")
-            ui.label("The name is the bucket's name: 3 to 63 lowercase letters, digits, and dashes, "
-                     "unique across Scaleway. Use an API key whose access key and secret key may "
-                     "manage Object Storage.").classes("text-sm muted")
+            with ui.element("ol").classes("text-sm muted key-steps"):
+                ui.html('<li>In the <a href="https://console.scaleway.com/iam/api-keys" target="_blank" '
+                        'rel="noopener">Scaleway console</a>, open <b>IAM &amp; API keys › API keys</b> and '
+                        'click <b>Generate API key</b>.</li>', sanitize=False)
+                ui.html("<li>Choose yourself as the bearer, or an IAM application with the "
+                        "<b>ObjectStorageFullAccess</b> permission set.</li>", sanitize=False)
+                ui.html("<li>For <i>Will this API key be used for Object Storage?</i> choose <b>Yes, set up "
+                        "preferred Project</b>: the bucket is created in that project.</li>", sanitize=False)
+                ui.html("<li>Copy the <b>access key</b> and the <b>secret key</b>; Scaleway shows the "
+                        "secret only once.</li>", sanitize=False)
+            ui.label("The name becomes the bucket's name: 3 to 63 lowercase letters, digits, and dashes, "
+                     "unique across Scaleway. Pick the region your machines rent in; downloads within "
+                     "a region are free.").classes("text-sm muted")
             name = ui.input("Name", placeholder="scraperack-waw").classes("w-full")
             region = ui.select(SCALEWAY_REGIONS, value="pl-waw", label="Region").classes("w-full")
             with ui.row().classes("w-full no-wrap"):
