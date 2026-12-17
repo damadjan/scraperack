@@ -86,7 +86,7 @@ function progressRenderer(params) {
   const row = params.data
   if (row.kind !== 'import' && row.kind !== 'mirror') return ''
   const escape = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))
-  const detail = `<small class="${row.status === 'failed' ? 'status-error' : ''}">${escape(row.detail)}</small>`
+  const detail = `<small class="${row.status === 'failed' ? 'status-error' : ''}" title="${escape(row.detail)}">${escape(row.detail)}</small>`
   if (row.status !== 'importing' && row.status !== 'uploading') return `<div class="progress-cell">${detail}</div>`
   const bar = row.progress == null
     ? '<div class="progress-bar indeterminate"><span></span></div>'
