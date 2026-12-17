@@ -870,7 +870,42 @@ impl Cluster {
         true
     }
 
+    /// Work out every node's reserved CPU and memory from what holds it: its assigned and
+    /// running tasks and its warm microVMs, each at its pool's size. A reservation whose
+    /// pool is gone counts nothing.
+    pub fn recount_reservations(&mut self) {
+        let mut used = HashMap::<Uuid, (u32, u32)>::new();
+        for node in self.nodes.values() {
+            let entry = used.entry(node.id).or_default();
+            for (name, count) in &node.idle_instances {
+                if let Some(pool) = self.pools.get(name) {
+                    entry.0 = entry
+                        .0
+                        .saturating_add(pool.cpu_millis.saturating_mul(*count));
+                    entry.1 = entry
+                        .1
+                        .saturating_add(pool.memory_mib.saturating_mul(*count));
+                }
+            }
+        }
+        for task in self.tasks.values() {
+            if !matches!(task.status, TaskStatus::Assigned | TaskStatus::Running) {
+                continue;
+            }
+            if let (Some(node), Some(pool)) = (task.node, self.pools.get(&task.pool))
+                && let Some(entry) = used.get_mut(&node)
+            {
+                entry.0 = entry.0.saturating_add(pool.cpu_millis);
+                entry.1 = entry.1.saturating_add(pool.memory_mib);
+            }
+        }
+        for node in self.nodes.values_mut() {
+            (node.used_cpu_millis, node.used_memory_mib) = used[&node.id];
+        }
+    }
+
     pub fn schedule_queued(&mut self) -> Vec<Task> {
+        self.recount_reservations();
         let mut queued = self
             .tasks
             .values()
@@ -887,23 +922,17 @@ impl Cluster {
         scheduled
     }
 
+    /// The task's microVM stays warm on its node, or goes. Its reservation is recounted
+    /// once the task has ended or queued again (see `recount_reservations`).
     pub fn release(&mut self, task_id: Uuid, keep_idle: bool) {
         let Some(task) = self.tasks.get(&task_id) else {
             return;
         };
-        let Some(node_id) = task.node else {
+        if !keep_idle || !self.pools.contains_key(&task.pool) {
             return;
-        };
-        let Some(pool) = self.pools.get(&task.pool) else {
-            return;
-        };
-        if let Some(node) = self.nodes.get_mut(&node_id) {
-            if keep_idle {
-                *node.idle_instances.entry(pool.name.clone()).or_default() += 1;
-            } else {
-                node.used_cpu_millis = node.used_cpu_millis.saturating_sub(pool.cpu_millis);
-                node.used_memory_mib = node.used_memory_mib.saturating_sub(pool.memory_mib);
-            }
+        }
+        if let Some(node) = task.node.and_then(|node| self.nodes.get_mut(&node)) {
+            *node.idle_instances.entry(task.pool.clone()).or_default() += 1;
         }
     }
 
@@ -994,6 +1023,7 @@ impl Cluster {
             tracing::warn!(task = %id, error = ?task.error, "ending a task");
             ended.push(self.tasks.remove(&id).unwrap());
         }
+        self.recount_reservations();
         (changed, ended)
     }
 
@@ -1454,6 +1484,21 @@ mod tests {
         assert!(changed.is_empty() && ended.is_empty());
         let (_, ended) = cluster.expire_tasks(now + 1);
         assert_eq!(ended[0].status, TaskStatus::TimedOut);
+    }
+
+    #[test]
+    fn a_task_whose_pool_was_removed_frees_its_reservation() {
+        let (mut cluster, first, _) = packing_cluster();
+        let task = queued(&mut cluster, "p");
+        assert!(cluster.schedule(task));
+        let node = cluster.tasks[&task].node.unwrap();
+        assert_eq!(cluster.nodes[&node].used_memory_mib, 256);
+        cluster.pools.remove("p");
+        cluster.release(task, true);
+        cluster.tasks.remove(&task);
+        cluster.schedule_queued();
+        assert_eq!(cluster.nodes[&node].used_memory_mib, 0);
+        assert_eq!(cluster.nodes[&first].used_cpu_millis, 0);
     }
 
     #[test]
